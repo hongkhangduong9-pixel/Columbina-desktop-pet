@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Desktop Pet</string>
+    <string name="home_subtitle">Thú cưng pixel nổi trên màn hình</string>
+    <string name="home_stage">Giai đoạn 1 · Khung dự án</string>
+    <string name="home_assets_ok">Đã nạp %1$d clip · %2$d frame</string>
+    <string name="home_assets_missing">Không tìm thấy sprite trong assets</string>
+</resources>
