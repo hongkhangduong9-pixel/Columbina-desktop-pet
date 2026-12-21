@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="brand_primary">#5B6CE1</color>
+    <color name="brand_secondary">#8C9BFF</color>
+    <color name="bg_surface">#F5F6FB</color>
+    <color name="card_surface">#FFFFFF</color>
+    <color name="text_primary">#1D2233</color>
+    <color name="text_secondary">#5A627A</color>
+    <color name="status_ok">#1B8749</color>
+    <color name="status_error">#C63636</color>
+    <color name="ic_launcher_bg">#EEF1FF</color>
+</resources>

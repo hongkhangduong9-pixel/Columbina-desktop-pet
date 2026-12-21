@@ -1,8 +1,12 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">Desktop Pet</string>
-    <string name="home_subtitle">Thú cưng pixel nổi trên màn hình</string>
-    <string name="home_stage">Giai đoạn 1 · Khung dự án</string>
-    <string name="home_assets_ok">Đã nạp %1$d clip · %2$d frame</string>
-    <string name="home_assets_missing">Không tìm thấy sprite trong assets</string>
+    <string name="sprite_test_title">Test sprite</string>
+    <string name="notif_channel_name">Desktop Pet đang chạy</string>
+    <string name="notif_channel_desc">Thông báo duy trì thú cưng pixel nổi trên màn hình.</string>
+    <string name="notif_running_visible">Pet đang hiển thị trên màn hình</string>
+    <string name="notif_running_hidden">Pet đang tạm ẩn</string>
+    <string name="notif_action_hide">Ẩn pet</string>
+    <string name="notif_action_show">Hiện pet</string>
+    <string name="notif_action_settings">Mở cài đặt</string>
 </resources>

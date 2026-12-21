@@ -1,0 +1,34 @@
+{
+  "version": 1,
+  "name": "Mặc định",
+  "global": { "cellDp": 96, "gravityDp": 1800, "moveHz": 30, "defaultFps": 12 },
+  "brain": {
+    "choices": [
+      { "do": "stand", "weight": 3 },
+      { "do": "travel", "weight": 5 }
+    ],
+    "travel": { "floorChance": 0.7, "walkDp": 70, "climbDp": 50 },
+    "eat": { "afterSequences": [1, 4], "repeat": [1, 4], "msPerRepeat": 4000, "onlyOnFloor": true }
+  },
+  "sequences": {
+    "stand":       [ { "loop": "stand", "times": [1, 3] } ],
+    "stand_cling": [ { "loop": "stand_climb", "times": [1, 3] } ],
+    "walk":        [ "xoay_nguoi", { "loop": "walk", "until": "arrived" }, "xoay_lai" ],
+    "climb":       [ "start_climb", { "loop": "climb", "until": "arrived" } ],
+    "jump":        [ "push", { "loop": "fall", "until": "landed" }, "dap_dat_climb" ],
+    "eat":         [ "start_eat", { "loop": "eatting", "times": "eatRepeat" }, "done_eatting" ],
+    "pickup":      [ "nhat_len", { "loop": "lo_lung", "until": "released" } ],
+    "drop":        [ { "loop": "lo_lung", "until": "landed" }, "tiep_dat_nhat" ],
+    "think":       [ "start_thinking", { "loop": "thinking", "until": "bubbleClosed" }, "end_thinking" ]
+  },
+  "shake": { "threshold": 14, "cooldownMs": 1200, "flingScale": 0.5, "sequence": "drop" },
+  "touch": { "holdMs": 250, "doubleTapMs": 300 },
+  "speedGroups": {
+    "stand": ["stand", "stand_climb"],
+    "walk": ["xoay_nguoi", "walk", "xoay_lai"],
+    "climb": ["start_climb", "climb", "push", "fall", "dap_dat_climb"],
+    "eat": ["start_eat", "eatting", "done_eatting"],
+    "interact": ["nhat_len", "lo_lung", "tiep_dat_nhat", "start_thinking", "thinking", "end_thinking"]
+  },
+  "clipFps": {}
+}
