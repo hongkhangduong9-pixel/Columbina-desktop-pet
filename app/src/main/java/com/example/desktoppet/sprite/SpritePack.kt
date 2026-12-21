@@ -209,6 +209,7 @@ object SpritePackLoader {
                     } else if (w != expectedW || h != expectedH) {
                         errors.add("Clip '$clipName'/'$fname': kích thước ${w}×${h} khác với ${expectedW}×${expectedH}")
                     }
+                    Unit
                 }
             }
             totalFrames += indexed.size
