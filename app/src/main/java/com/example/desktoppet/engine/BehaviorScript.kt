@@ -1,635 +1,379 @@
 package com.example.desktoppet.engine
 
+import org.json.JSONArray
+import org.json.JSONException
+import org.json.JSONObject
 import kotlin.math.floor
 
-/** Sự kiện kết thúc cho bước lặp dạng { "loop": "...", "until": "..." }. */
-enum class UntilEvent(val jsonName: String) {
+/** Lỗi script, message đã có đường dẫn tới chỗ sai (vd. "sequences.walk[1].until: ..."). */
+class ScriptException(message: String) : Exception(message)
+
+enum class Until(val key: String) {
     ARRIVED("arrived"),
     LANDED("landed"),
     RELEASED("released"),
-    BUBBLE_CLOSED("bubbleClosed");
+    BUBBLE_CLOSED("bubbleClosed")
+}
 
-    companion object {
-        fun fromJson(name: String): UntilEvent? = values().firstOrNull { it.jsonName == name }
+sealed class Step {
+    /** Phát clip đúng 1 lần. */
+    class Once(val clip: String) : Step()
+
+    /** Lặp clip: min..max lần (hoặc eatRepeat), hoặc tới khi sự kiện [until] xảy ra. */
+    class Loop(
+        val clip: String,
+        val min: Int,
+        val max: Int,
+        val eatRepeat: Boolean,
+        val until: Until?
+    ) : Step()
+}
+
+class Seq(val steps: List<Step>) {
+    /** Bản bỏ phần "đuôi" sau vòng lặp until:arrived cuối (dùng khi đi tới góc rồi leo luôn). */
+    val trimmed: List<Step> = run {
+        var last = -1
+        for (i in steps.indices) {
+            val st = steps[i]
+            if (st is Step.Loop && st.until == Until.ARRIVED) last = i
+        }
+        if (last < 0) steps else steps.subList(0, last + 1)
     }
 }
 
-sealed class SequenceStep {
-    abstract val clip: String
+class Choice(val action: String, val weight: Float)
 
-    data class PlayOnce(override val clip: String) : SequenceStep()
-
-    data class LoopTimes(
-        override val clip: String,
-        val minTimes: Int,
-        val maxTimes: Int,
-        val isEatRepeat: Boolean = false
-    ) : SequenceStep()
-
-    data class LoopUntil(
-        override val clip: String,
-        val until: UntilEvent
-    ) : SequenceStep()
-}
-
-data class GlobalConfig(
-    val cellDp: Float,
-    val gravityDp: Float,
-    val moveHz: Int,
-    val defaultFps: Float
-)
-
-data class BrainChoice(
-    val action: String,
-    val weight: Float
-)
-
-data class TravelConfig(
-    val floorChance: Float,
-    val walkDp: Float,
-    val climbDp: Float
-)
-
-data class EatConfig(
-    val afterSeqMin: Int,
-    val afterSeqMax: Int,
-    val repeatMin: Int,
-    val repeatMax: Int,
-    val msPerRepeat: Int,
-    val onlyOnFloor: Boolean
-)
-
-data class BrainConfig(
-    val choices: List<BrainChoice>,
-    val travel: TravelConfig,
-    val eat: EatConfig
-)
-
-data class ShakeConfig(
+class ShakeConfig(
     val threshold: Float,
-    val cooldownMs: Long,
+    val cooldownMs: Int,
     val flingScale: Float,
     val sequence: String
 )
 
-data class TouchConfig(
-    val holdMs: Long,
-    val doubleTapMs: Long
-)
+class TouchConfig(val holdMs: Int, val doubleTapMs: Int)
 
-data class BehaviorScript(
-    val version: Int,
+class BehaviorConfig(
     val name: String,
-    val global: GlobalConfig,
-    val brain: BrainConfig,
-    val sequences: Map<String, List<SequenceStep>>,
+    val cellDp: Float,
+    val gravityDp: Float,
+    val moveHz: Int,
+    val defaultFps: Float,
+    val choices: List<Choice>,
+    val floorChance: Float,
+    val walkDp: Float,
+    val climbDp: Float,
+    val eatAfterMin: Int,
+    val eatAfterMax: Int,
+    val eatRepeatMin: Int,
+    val eatRepeatMax: Int,
+    val msPerRepeat: Float,
+    val eatOnlyOnFloor: Boolean,
+    val sequences: Map<String, Seq>,
     val shake: ShakeConfig,
     val touch: TouchConfig,
-    val speedGroups: Map<String, Set<String>>,
+    val speedGroups: Map<String, List<String>>,
     val clipFps: Map<String, Float>
-) {
-    private val clipToGroup: Map<String, String> = buildMap {
-        for ((group, clips) in speedGroups) {
-            for (clip in clips) {
-                put(clip, group)
-            }
-        }
-    }
+)
 
-    fun speedGroupOf(clip: String): String? = clipToGroup[clip]
-
-    fun effectiveFps(
-        clip: String,
-        packFps: Map<String, Float>,
-        speedMultipliers: Map<String, Float>,
-        powerSaveMode: Boolean
-    ): Float {
-        val base = clipFps[clip] ?: packFps[clip] ?: global.defaultFps
-        val group = speedGroupOf(clip)
-        val groupMul = if (group != null) (speedMultipliers[group] ?: 1f) else 1f
-        val saveMul = if (powerSaveMode) 0.5f else 1f
-        return (base * groupMul * saveMul).coerceAtLeast(1f)
-    }
-
-    fun effectiveMoveHz(powerSaveMode: Boolean): Int {
-        return if (powerSaveMode) global.moveHz.coerceAtMost(20) else global.moveHz
-    }
-}
-
-sealed class ScriptParseResult {
-    data class Success(val script: BehaviorScript) : ScriptParseResult()
-    data class Failure(val errors: List<String>) : ScriptParseResult() {
-        fun formattedMessage(): String = errors.joinToString("\n")
-    }
-}
-
-/** Parser và bộ kiểm tra lỗi chi tiết cho script hành vi JSON. */
-object BehaviorScriptParser {
-
-    val REQUIRED_CLIPS: List<String> = listOf(
-        "stand",
-        "stand_climb",
-        "xoay_nguoi",
-        "walk",
-        "xoay_lai",
-        "start_climb",
-        "climb",
-        "push",
-        "fall",
-        "dap_dat_climb",
-        "start_eat",
-        "eatting",
-        "done_eatting",
-        "nhat_len",
-        "lo_lung",
-        "tiep_dat_nhat",
-        "start_thinking",
-        "thinking",
-        "end_thinking"
+/** Đọc và kiểm tra script hành vi JSON. Mọi lỗi đều ném [ScriptException] kèm đường dẫn. */
+object BehaviorScript {
+    val REQUIRED_SEQUENCES = listOf(
+        "stand", "stand_cling", "walk", "climb", "jump", "eat", "pickup", "drop", "think"
     )
+    val SPEED_GROUPS = listOf("stand", "walk", "climb", "eat", "interact")
+    private val CHOICE_ACTIONS = setOf("stand", "travel")
 
-    val REQUIRED_CLIP_SET: Set<String> = REQUIRED_CLIPS.toSet()
-
-    val REQUIRED_SEQUENCES: List<String> = listOf(
-        "stand",
-        "stand_cling",
-        "walk",
-        "climb",
-        "jump",
-        "eat",
-        "pickup",
-        "drop",
-        "think"
-    )
-
-    val ALLOWED_BRAIN_ACTIONS: Set<String> = setOf("stand", "travel")
-
-    val SPEED_GROUP_NAMES: List<String> = listOf("stand", "walk", "climb", "eat", "interact")
-
-    fun parse(
-        jsonText: String,
-        availableClips: Set<String> = REQUIRED_CLIP_SET
-    ): ScriptParseResult {
+    fun parse(text: String): BehaviorConfig {
         val root = try {
-            JsonParser.parse(jsonText)
-        } catch (e: JsonSyntaxException) {
-            return ScriptParseResult.Failure(listOf(e.message ?: "Lỗi cú pháp JSON"))
+            JSONObject(text)
+        } catch (e: JSONException) {
+            throw ScriptException(syntaxMessage(text, e))
         }
 
-        val errors = ArrayList<String>()
-        val rootObj = asObject(root, "<root>", errors)
-            ?: return ScriptParseResult.Failure(errors)
+        val version = int(root, "version", "", 1, 0, 9999)
+        if (version != 1) fail("version", "chỉ hỗ trợ version 1")
+        val name = str(root, "name", "", "Tuỳ chỉnh")
 
-        val version = reqInt(rootObj, "version", "version", errors, min = 1) ?: 1
-        val name = reqString(rootObj, "name", "name", errors, nonEmpty = true) ?: "Tùy chỉnh"
+        val global = optObj(root, "global", "")
+        val cellDp = num(global, "cellDp", "global", 96.0, 24.0, 400.0).toFloat()
+        val gravityDp = num(global, "gravityDp", "global", 1800.0, 100.0, 20000.0).toFloat()
+        val moveHz = int(global, "moveHz", "global", 30, 5, 60)
+        val defaultFps = num(global, "defaultFps", "global", 12.0, 1.0, 60.0).toFloat()
 
-        val global = parseGlobal(rootObj["global"], errors)
-        val brain = parseBrain(rootObj["brain"], errors)
-        val sequences = parseSequences(rootObj["sequences"], availableClips, errors)
-        val shake = parseShake(rootObj["shake"], sequences.keys, errors)
-        val touch = parseTouch(rootObj["touch"], errors)
-        val speedGroups = parseSpeedGroups(rootObj["speedGroups"], availableClips, errors)
-        val clipFps = parseClipFps(rootObj["clipFps"], availableClips, errors)
+        // ── brain ──
+        val brain = getObj(root, "brain", "")
+        val choicesArr = brain.opt("choices") as? JSONArray
+            ?: fail("brain.choices", "thiếu hoặc không phải mảng")
+        if (choicesArr.length() == 0) fail("brain.choices", "không được rỗng")
+        val choices = ArrayList<Choice>()
+        var totalWeight = 0f
+        for (i in 0 until choicesArr.length()) {
+            val p = "brain.choices[$i]"
+            val c = choicesArr.opt(i) as? JSONObject ?: fail(p, "phải là đối tượng {do, weight}")
+            val action = str(c, "do", p, null)
+            if (action !in CHOICE_ACTIONS) {
+                fail("$p.do", "giá trị lạ \"$action\" (chỉ nhận \"stand\" hoặc \"travel\")")
+            }
+            val w = num(c, "weight", p, null, 0.0, 1000.0).toFloat()
+            totalWeight += w
+            choices.add(Choice(action, w))
+        }
+        if (totalWeight <= 0f) fail("brain.choices", "tổng weight phải lớn hơn 0")
 
-        if (errors.isNotEmpty()) {
-            return ScriptParseResult.Failure(errors)
+        val travel = optObj(brain, "travel", "brain")
+        val floorChance = num(travel, "floorChance", "brain.travel", 0.7, 0.0, 1.0).toFloat()
+        val walkDp = num(travel, "walkDp", "brain.travel", 70.0, 1.0, 2000.0).toFloat()
+        val climbDp = num(travel, "climbDp", "brain.travel", 50.0, 1.0, 2000.0).toFloat()
+
+        val eat = optObj(brain, "eat", "brain")
+        val after = intRange(eat, "afterSequences", "brain.eat", 1, 4, 1, 99)
+        val repeat = intRange(eat, "repeat", "brain.eat", 1, 4, 1, 20)
+        val msPerRepeat = num(eat, "msPerRepeat", "brain.eat", 4000.0, 100.0, 600000.0).toFloat()
+        val onlyOnFloor = bool(eat, "onlyOnFloor", "brain.eat", true)
+
+        // ── sequences ──
+        val seqObj = getObj(root, "sequences", "")
+        val seqs = LinkedHashMap<String, Seq>()
+        val keys = seqObj.keys()
+        while (keys.hasNext()) {
+            val k = keys.next()
+            val p = "sequences.$k"
+            val arr = seqObj.opt(k) as? JSONArray ?: fail(p, "phải là mảng các bước [ ... ]")
+            if (arr.length() == 0) fail(p, "không được rỗng")
+            seqs[k] = Seq(parseSteps(arr, p))
+        }
+        for (req in REQUIRED_SEQUENCES) {
+            if (!seqs.containsKey(req)) fail("sequences.$req", "thiếu sequence bắt buộc")
+        }
+        requireUntil(seqs, "walk", Until.ARRIVED)
+        requireUntil(seqs, "climb", Until.ARRIVED)
+        requireUntil(seqs, "jump", Until.LANDED)
+
+        // ── shake / touch ──
+        val shakeObj = optObj(root, "shake", "")
+        val shake = ShakeConfig(
+            num(shakeObj, "threshold", "shake", 14.0, 1.0, 100.0).toFloat(),
+            int(shakeObj, "cooldownMs", "shake", 1200, 0, 60000),
+            num(shakeObj, "flingScale", "shake", 0.5, 0.0, 5.0).toFloat(),
+            str(shakeObj, "sequence", "shake", "drop")
+        )
+        if (!seqs.containsKey(shake.sequence)) {
+            fail("shake.sequence", "không có sequence \"${shake.sequence}\"")
+        }
+        val touchObj = optObj(root, "touch", "")
+        val touch = TouchConfig(
+            int(touchObj, "holdMs", "touch", 250, 50, 5000),
+            int(touchObj, "doubleTapMs", "touch", 300, 50, 2000)
+        )
+
+        // ── speedGroups / clipFps ──
+        val sgObj = optObj(root, "speedGroups", "")
+        val groups = LinkedHashMap<String, List<String>>()
+        val gk = sgObj.keys()
+        while (gk.hasNext()) {
+            val k = gk.next()
+            val p = "speedGroups.$k"
+            if (k !in SPEED_GROUPS) {
+                fail(p, "nhóm lạ (chỉ nhận: ${SPEED_GROUPS.joinToString()})")
+            }
+            val a = sgObj.opt(k) as? JSONArray ?: fail(p, "phải là mảng tên clip")
+            val list = ArrayList<String>()
+            for (i in 0 until a.length()) {
+                list.add(a.opt(i) as? String ?: fail("$p[$i]", "phải là tên clip (chuỗi)"))
+            }
+            groups[k] = list
         }
 
-        return ScriptParseResult.Success(
-            BehaviorScript(
-                version = version,
-                name = name,
-                global = global,
-                brain = brain,
-                sequences = sequences,
-                shake = shake,
-                touch = touch,
-                speedGroups = speedGroups,
-                clipFps = clipFps
-            )
+        val fpsObj = optObj(root, "clipFps", "")
+        val clipFps = LinkedHashMap<String, Float>()
+        val fk = fpsObj.keys()
+        while (fk.hasNext()) {
+            val k = fk.next()
+            clipFps[k] = num(fpsObj, k, "clipFps", null, 1.0, 120.0).toFloat()
+        }
+
+        return BehaviorConfig(
+            name = name,
+            cellDp = cellDp,
+            gravityDp = gravityDp,
+            moveHz = moveHz,
+            defaultFps = defaultFps,
+            choices = choices,
+            floorChance = floorChance,
+            walkDp = walkDp,
+            climbDp = climbDp,
+            eatAfterMin = after.first,
+            eatAfterMax = after.second,
+            eatRepeatMin = repeat.first,
+            eatRepeatMax = repeat.second,
+            msPerRepeat = msPerRepeat,
+            eatOnlyOnFloor = onlyOnFloor,
+            sequences = seqs,
+            shake = shake,
+            touch = touch,
+            speedGroups = groups,
+            clipFps = clipFps
         )
     }
 
-    private fun parseGlobal(value: JsonValue?, errors: MutableList<String>): GlobalConfig {
-        val obj = reqObj(value, "global", errors)
-            ?: return GlobalConfig(96f, 1800f, 30, 12f)
-        val cellDp = reqFloat(obj, "cellDp", "global.cellDp", errors, min = 16f, max = 600f) ?: 96f
-        val gravityDp = reqFloat(obj, "gravityDp", "global.gravityDp", errors, min = 100f, max = 10000f) ?: 1800f
-        val moveHz = reqInt(obj, "moveHz", "global.moveHz", errors, min = 1, max = 60) ?: 30
-        val defaultFps = reqFloat(obj, "defaultFps", "global.defaultFps", errors, min = 1f, max = 60f) ?: 12f
-        return GlobalConfig(cellDp, gravityDp, moveHz, defaultFps)
+    /** Kiểm tra mọi tên clip trong script đều có trong gói pet. */
+    fun validateClips(cfg: BehaviorConfig, available: Set<String>) {
+        for ((name, seq) in cfg.sequences) {
+            for (i in seq.steps.indices) {
+                val st = seq.steps[i]
+                val clip = when (st) {
+                    is Step.Once -> st.clip
+                    is Step.Loop -> st.clip
+                }
+                if (clip !in available) {
+                    fail("sequences.$name[$i]", "clip \"$clip\" không có trong gói pet đang dùng")
+                }
+            }
+        }
+        for ((g, list) in cfg.speedGroups) {
+            for (i in list.indices) {
+                if (list[i] !in available) {
+                    fail("speedGroups.$g[$i]", "clip \"${list[i]}\" không có trong gói pet đang dùng")
+                }
+            }
+        }
+        for (k in cfg.clipFps.keys) {
+            if (k !in available) fail("clipFps.$k", "clip \"$k\" không có trong gói pet đang dùng")
+        }
     }
 
-    private fun parseBrain(value: JsonValue?, errors: MutableList<String>): BrainConfig {
-        val defaultTravel = TravelConfig(0.7f, 70f, 50f)
-        val defaultEat = EatConfig(1, 4, 1, 4, 4000, true)
-        val obj = reqObj(value, "brain", errors)
-            ?: return BrainConfig(emptyList(), defaultTravel, defaultEat)
+    // ───────────────────────── helper ─────────────────────────
 
-        val choicesVal = obj["choices"]
-        val choicesArr = reqArr(choicesVal, "brain.choices", errors)
-        val choices = ArrayList<BrainChoice>()
-        if (choicesArr != null) {
-            if (choicesArr.isEmpty()) {
-                errors.add("brain.choices: danh sách không được rỗng")
+    private fun parseSteps(arr: JSONArray, path: String): List<Step> {
+        val out = ArrayList<Step>()
+        for (i in 0 until arr.length()) {
+            val p = "$path[$i]"
+            val e = arr.opt(i)
+            if (e is String) {
+                if (e.isEmpty()) fail(p, "tên clip rỗng")
+                out.add(Step.Once(e))
+            } else if (e is JSONObject) {
+                out.add(parseLoop(e, p))
             } else {
-                var totalWeight = 0f
-                for (i in choicesArr.indices) {
-                    val path = "brain.choices[$i]"
-                    val cObj = asObject(choicesArr[i], path, errors) ?: continue
-                    val action = reqString(cObj, "do", "$path.do", errors, nonEmpty = true)
-                    if (action != null && action !in ALLOWED_BRAIN_ACTIONS) {
-                        errors.add("$path.do: giá trị không hợp lệ '$action' (chỉ chấp nhận: stand, travel)")
-                    }
-                    val weight = reqFloat(cObj, "weight", "$path.weight", errors, min = 0.001f)
-                    if (action != null && weight != null) {
-                        choices.add(BrainChoice(action, weight))
-                        totalWeight += weight
-                    }
-                }
-                if (totalWeight <= 0f) {
-                    errors.add("brain.choices: tổng weight phải lớn hơn 0")
-                }
+                fail(p, "phải là tên clip (chuỗi) hoặc đối tượng {loop, times|until}")
             }
         }
-
-        val travelObj = reqObj(obj["travel"], "brain.travel", errors)
-        val travel = if (travelObj == null) {
-            defaultTravel
-        } else {
-            val floorChance = reqFloat(travelObj, "floorChance", "brain.travel.floorChance", errors, min = 0f, max = 1f) ?: 0.7f
-            val walkDp = reqFloat(travelObj, "walkDp", "brain.travel.walkDp", errors, min = 1f, max = 1000f) ?: 70f
-            val climbDp = reqFloat(travelObj, "climbDp", "brain.travel.climbDp", errors, min = 1f, max = 1000f) ?: 50f
-            TravelConfig(floorChance, walkDp, climbDp)
-        }
-
-        val eatObj = reqObj(obj["eat"], "brain.eat", errors)
-        val eat = if (eatObj == null) {
-            defaultEat
-        } else {
-            val after = reqIntRange(eatObj["afterSequences"], "brain.eat.afterSequences", errors, min = 1)
-                ?: Pair(1, 4)
-            val rep = reqIntRange(eatObj["repeat"], "brain.eat.repeat", errors, min = 1)
-                ?: Pair(1, 4)
-            val msPerRep = reqInt(eatObj, "msPerRepeat", "brain.eat.msPerRepeat", errors, min = 100) ?: 4000
-            val onlyFloor = reqBool(eatObj, "onlyOnFloor", "brain.eat.onlyOnFloor", errors) ?: true
-            EatConfig(after.first, after.second, rep.first, rep.second, msPerRep, onlyFloor)
-        }
-
-        return BrainConfig(choices, travel, eat)
+        return out
     }
 
-    private fun parseSequences(
-        value: JsonValue?,
-        availableClips: Set<String>,
-        errors: MutableList<String>
-    ): Map<String, List<SequenceStep>> {
-        val obj = reqObj(value, "sequences", errors) ?: return emptyMap()
-        val result = LinkedHashMap<String, List<SequenceStep>>()
+    private fun parseLoop(o: JSONObject, p: String): Step.Loop {
+        val clip = o.opt("loop") as? String ?: fail("$p.loop", "thiếu tên clip (chuỗi)")
+        val hasTimes = o.has("times")
+        val hasUntil = o.has("until")
+        if (hasTimes == hasUntil) fail(p, "cần đúng một trong hai khoá \"times\" hoặc \"until\"")
 
-        for ((seqName, seqVal) in obj.entries) {
-            val seqPath = "sequences.$seqName"
-            val arr = reqArr(seqVal, seqPath, errors) ?: continue
-            if (arr.isEmpty()) {
-                errors.add("$seqPath: sequence không được rỗng")
-                continue
-            }
-            val steps = ArrayList<SequenceStep>(arr.size)
-            for (i in arr.indices) {
-                val stepPath = "$seqPath[$i]"
-                val step = parseStep(arr[i], stepPath, availableClips, errors)
-                if (step != null) steps.add(step)
-            }
-            result[seqName] = steps
+        if (hasUntil) {
+            val u = o.opt("until") as? String ?: fail("$p.until", "phải là chuỗi")
+            val until = Until.values().firstOrNull { it.key == u }
+                ?: fail("$p.until", "giá trị lạ \"$u\" (arrived, landed, released, bubbleClosed)")
+            return Step.Loop(clip, 0, 0, false, until)
         }
 
-        for (reqName in REQUIRED_SEQUENCES) {
-            if (!result.containsKey(reqName)) {
-                errors.add("sequences.$reqName: thiếu sequence bắt buộc")
-            }
+        val tp = "$p.times"
+        val t = o.opt("times")
+        if (t is Number) {
+            val n = wholeNumber(t.toDouble(), tp)
+            if (n < 1) fail(tp, "phải >= 1")
+            return Step.Loop(clip, n, n, false, null)
         }
-        return result
+        if (t is JSONArray) {
+            if (t.length() != 2) fail(tp, "mảng phải có đúng 2 số [min, max]")
+            val a = wholeNumber((t.opt(0) as? Number)?.toDouble() ?: fail("$tp[0]", "phải là số"), "$tp[0]")
+            val b = wholeNumber((t.opt(1) as? Number)?.toDouble() ?: fail("$tp[1]", "phải là số"), "$tp[1]")
+            if (a < 1 || b < a) fail(tp, "cần 1 <= min <= max")
+            return Step.Loop(clip, a, b, false, null)
+        }
+        if (t is String) {
+            if (t == "eatRepeat") return Step.Loop(clip, 1, 1, true, null)
+            fail(tp, "giá trị lạ \"$t\" (chỉ nhận số, [min,max] hoặc \"eatRepeat\")")
+        }
+        fail(tp, "phải là số, [min,max] hoặc \"eatRepeat\"")
     }
 
-    private fun parseStep(
-        value: JsonValue,
-        path: String,
-        availableClips: Set<String>,
-        errors: MutableList<String>
-    ): SequenceStep? {
-        return when (value) {
-            is JsonValue.Str -> {
-                val clip = value.value
-                validateClip(clip, path, availableClips, errors)
-                SequenceStep.PlayOnce(clip)
-            }
-            is JsonValue.Obj -> {
-                val map = value.entries
-                val clip = reqString(map, "loop", "$path.loop", errors, nonEmpty = true) ?: return null
-                validateClip(clip, "$path.loop", availableClips, errors)
-                val hasTimes = map.containsKey("times")
-                val hasUntil = map.containsKey("until")
-                if (hasTimes == hasUntil) {
-                    errors.add("$path: bước loop phải có đúng một trong hai trường 'times' hoặc 'until'")
-                    return null
-                }
-                if (hasTimes) {
-                    when (val tv = map["times"]!!) {
-                        is JsonValue.Str -> {
-                            if (tv.value != "eatRepeat") {
-                                errors.add("$path.times: chuỗi không hợp lệ '${tv.value}' (chỉ chấp nhận 'eatRepeat')")
-                                null
-                            } else {
-                                SequenceStep.LoopTimes(clip, 1, 1, isEatRepeat = true)
-                            }
-                        }
-                        is JsonValue.Num -> {
-                            val n = toExactInt(tv)
-                            if (n == null || n < 1) {
-                                errors.add("$path.times: phải là số nguyên >= 1")
-                                null
-                            } else {
-                                SequenceStep.LoopTimes(clip, n, n)
-                            }
-                        }
-                        is JsonValue.Arr -> {
-                            val range = reqIntRange(tv, "$path.times", errors, min = 1) ?: return null
-                            SequenceStep.LoopTimes(clip, range.first, range.second)
-                        }
-                        else -> {
-                            errors.add("$path.times: phải là số nguyên, mảng [min, max] hoặc 'eatRepeat'")
-                            null
-                        }
-                    }
-                } else {
-                    val eventStr = reqString(map, "until", "$path.until", errors, nonEmpty = true) ?: return null
-                    val event = UntilEvent.fromJson(eventStr)
-                    if (event == null) {
-                        errors.add("$path.until: giá trị không hợp lệ '$eventStr' (chỉ chấp nhận: arrived, landed, released, bubbleClosed)")
-                        null
-                    } else {
-                        SequenceStep.LoopUntil(clip, event)
-                    }
-                }
-            }
-            else -> {
-                errors.add("$path: bước phải là chuỗi tên clip hoặc object {loop, times/until}")
-                null
-            }
-        }
+    private fun requireUntil(seqs: Map<String, Seq>, name: String, u: Until) {
+        val seq = seqs[name] ?: return
+        val ok = seq.steps.any { it is Step.Loop && it.until == u }
+        if (!ok) fail("sequences.$name", "phải có một bước {\"loop\": ..., \"until\": \"${u.key}\"}")
     }
 
-    private fun parseShake(
-        value: JsonValue?,
-        definedSequences: Set<String>,
-        errors: MutableList<String>
-    ): ShakeConfig {
-        val obj = reqObj(value, "shake", errors)
-            ?: return ShakeConfig(14f, 1200L, 0.5f, "drop")
-        val threshold = reqFloat(obj, "threshold", "shake.threshold", errors, min = 1f, max = 100f) ?: 14f
-        val cooldownMs = reqInt(obj, "cooldownMs", "shake.cooldownMs", errors, min = 0)?.toLong() ?: 1200L
-        val flingScale = reqFloat(obj, "flingScale", "shake.flingScale", errors, min = 0f, max = 5f) ?: 0.5f
-        val sequence = reqString(obj, "sequence", "shake.sequence", errors, nonEmpty = true) ?: "drop"
-        if (definedSequences.isNotEmpty() && sequence !in definedSequences) {
-            errors.add("shake.sequence: sequence '$sequence' chưa được khai báo trong sequences")
+    private fun wholeNumber(d: Double, path: String): Int {
+        if (d.isNaN() || d != floor(d) || d > 1_000_000.0 || d < -1_000_000.0) {
+            fail(path, "phải là số nguyên")
         }
-        return ShakeConfig(threshold, cooldownMs, flingScale, sequence)
-    }
-
-    private fun parseTouch(value: JsonValue?, errors: MutableList<String>): TouchConfig {
-        val obj = reqObj(value, "touch", errors) ?: return TouchConfig(250L, 300L)
-        val holdMs = reqInt(obj, "holdMs", "touch.holdMs", errors, min = 50, max = 2000)?.toLong() ?: 250L
-        val doubleTapMs = reqInt(obj, "doubleTapMs", "touch.doubleTapMs", errors, min = 100, max = 1500)?.toLong() ?: 300L
-        return TouchConfig(holdMs, doubleTapMs)
-    }
-
-    private fun parseSpeedGroups(
-        value: JsonValue?,
-        availableClips: Set<String>,
-        errors: MutableList<String>
-    ): Map<String, Set<String>> {
-        if (value == null) return emptyMap()
-        val obj = asObject(value, "speedGroups", errors) ?: return emptyMap()
-        val result = LinkedHashMap<String, Set<String>>()
-        for ((group, arrVal) in obj.entries) {
-            val gPath = "speedGroups.$group"
-            val arr = reqArr(arrVal, gPath, errors) ?: continue
-            val clips = LinkedHashSet<String>()
-            for (i in arr.indices) {
-                val item = arr[i]
-                if (item !is JsonValue.Str) {
-                    errors.add("$gPath[$i]: tên clip phải là chuỗi")
-                    continue
-                }
-                validateClip(item.value, "$gPath[$i]", availableClips, errors)
-                clips.add(item.value)
-            }
-            result[group] = clips
-        }
-        return result
-    }
-
-    private fun parseClipFps(
-        value: JsonValue?,
-        availableClips: Set<String>,
-        errors: MutableList<String>
-    ): Map<String, Float> {
-        if (value == null) return emptyMap()
-        val obj = asObject(value, "clipFps", errors) ?: return emptyMap()
-        val result = LinkedHashMap<String, Float>()
-        for ((clip, fpsVal) in obj.entries) {
-            val path = "clipFps.$clip"
-            validateClip(clip, path, availableClips, errors)
-            val fps = asFloat(fpsVal, path, errors, min = 1f, max = 60f)
-            if (fps != null) result[clip] = fps
-        }
-        return result
-    }
-
-    private fun validateClip(
-        clip: String,
-        path: String,
-        availableClips: Set<String>,
-        errors: MutableList<String>
-    ) {
-        if (clip.isEmpty()) {
-            errors.add("$path: tên clip không được rỗng")
-        } else if (availableClips.isNotEmpty() && clip !in availableClips) {
-            errors.add("$path: clip '$clip' không có trong gói pet hiện tại")
-        }
-    }
-
-    private fun reqObj(value: JsonValue?, path: String, errors: MutableList<String>): Map<String, JsonValue>? {
-        if (value == null) {
-            errors.add("$path: thiếu object bắt buộc")
-            return null
-        }
-        return asObject(value, path, errors)
-    }
-
-    private fun asObject(value: JsonValue, path: String, errors: MutableList<String>): Map<String, JsonValue>? {
-        return if (value is JsonValue.Obj) value.entries else {
-            errors.add("$path: phải là object {}")
-            null
-        }
-    }
-
-    private fun reqArr(value: JsonValue?, path: String, errors: MutableList<String>): List<JsonValue>? {
-        if (value == null) {
-            errors.add("$path: thiếu mảng bắt buộc")
-            return null
-        }
-        return if (value is JsonValue.Arr) value.items else {
-            errors.add("$path: phải là mảng []")
-            null
-        }
-    }
-
-    private fun reqString(
-        map: Map<String, JsonValue>,
-        key: String,
-        path: String,
-        errors: MutableList<String>,
-        nonEmpty: Boolean = false
-    ): String? {
-        val v = map[key]
-        if (v == null) {
-            errors.add("$path: thiếu trường chuỗi bắt buộc")
-            return null
-        }
-        if (v !is JsonValue.Str) {
-            errors.add("$path: phải là chuỗi")
-            return null
-        }
-        if (nonEmpty && v.value.isBlank()) {
-            errors.add("$path: chuỗi không được rỗng")
-            return null
-        }
-        return v.value
-    }
-
-    private fun reqBool(
-        map: Map<String, JsonValue>,
-        key: String,
-        path: String,
-        errors: MutableList<String>
-    ): Boolean? {
-        val v = map[key]
-        if (v == null) {
-            errors.add("$path: thiếu trường boolean bắt buộc")
-            return null
-        }
-        if (v !is JsonValue.Bool) {
-            errors.add("$path: phải là true/false")
-            return null
-        }
-        return v.value
-    }
-
-    private fun reqInt(
-        map: Map<String, JsonValue>,
-        key: String,
-        path: String,
-        errors: MutableList<String>,
-        min: Int? = null,
-        max: Int? = null
-    ): Int? {
-        val v = map[key]
-        if (v == null) {
-            errors.add("$path: thiếu trường số nguyên bắt buộc")
-            return null
-        }
-        if (v !is JsonValue.Num) {
-            errors.add("$path: phải là số nguyên")
-            return null
-        }
-        val n = toExactInt(v)
-        if (n == null) {
-            errors.add("$path: phải là số nguyên")
-            return null
-        }
-        if (min != null && n < min) {
-            errors.add("$path: phải >= $min (hiện tại: $n)")
-            return null
-        }
-        if (max != null && n > max) {
-            errors.add("$path: phải <= $max (hiện tại: $n)")
-            return null
-        }
-        return n
-    }
-
-    private fun reqFloat(
-        map: Map<String, JsonValue>,
-        key: String,
-        path: String,
-        errors: MutableList<String>,
-        min: Float? = null,
-        max: Float? = null
-    ): Float? {
-        val v = map[key]
-        if (v == null) {
-            errors.add("$path: thiếu trường số bắt buộc")
-            return null
-        }
-        return asFloat(v, path, errors, min, max)
-    }
-
-    private fun asFloat(
-        v: JsonValue,
-        path: String,
-        errors: MutableList<String>,
-        min: Float? = null,
-        max: Float? = null
-    ): Float? {
-        if (v !is JsonValue.Num || !v.value.isFinite()) {
-            errors.add("$path: phải là số hợp lệ")
-            return null
-        }
-        val f = v.value.toFloat()
-        if (min != null && f < min) {
-            errors.add("$path: phải >= $min (hiện tại: $f)")
-            return null
-        }
-        if (max != null && f > max) {
-            errors.add("$path: phải <= $max (hiện tại: $f)")
-            return null
-        }
-        return f
-    }
-
-    private fun reqIntRange(
-        value: JsonValue?,
-        path: String,
-        errors: MutableList<String>,
-        min: Int
-    ): Pair<Int, Int>? {
-        val arr = reqArr(value, path, errors) ?: return null
-        if (arr.size != 2) {
-            errors.add("$path: phải có đúng 2 phần tử [min, max]")
-            return null
-        }
-        val first = (arr[0] as? JsonValue.Num)?.let { toExactInt(it) }
-        val second = (arr[1] as? JsonValue.Num)?.let { toExactInt(it) }
-        if (first == null || second == null) {
-            errors.add("$path: hai phần tử phải là số nguyên")
-            return null
-        }
-        if (first < min) {
-            errors.add("$path[0]: phải >= $min (hiện tại: $first)")
-            return null
-        }
-        if (second < first) {
-            errors.add("$path: max ($second) phải >= min ($first)")
-            return null
-        }
-        return Pair(first, second)
-    }
-
-    private fun toExactInt(num: JsonValue.Num): Int? {
-        val d = num.value
-        if (!d.isFinite() || floor(d) != d) return null
-        if (d < Int.MIN_VALUE || d > Int.MAX_VALUE) return null
         return d.toInt()
+    }
+
+    private fun join(path: String, key: String): String = if (path.isEmpty()) key else "$path.$key"
+
+    private fun fail(path: String, msg: String): Nothing =
+        throw ScriptException(if (path.isEmpty()) msg else "$path: $msg")
+
+    private fun fmt(d: Double): String = if (d == floor(d)) d.toLong().toString() else d.toString()
+
+    private fun getObj(o: JSONObject, key: String, path: String): JSONObject {
+        val v = o.opt(key) ?: fail(join(path, key), "thiếu mục này")
+        return v as? JSONObject ?: fail(join(path, key), "phải là đối tượng { }")
+    }
+
+    private fun optObj(o: JSONObject, key: String, path: String): JSONObject {
+        val v = o.opt(key) ?: return JSONObject()
+        return v as? JSONObject ?: fail(join(path, key), "phải là đối tượng { }")
+    }
+
+    private fun num(o: JSONObject, key: String, path: String, def: Double?, lo: Double, hi: Double): Double {
+        val p = join(path, key)
+        val v = o.opt(key)
+        if (v == null) return def ?: fail(p, "thiếu giá trị")
+        if (v !is Number) fail(p, "phải là số")
+        val d = v.toDouble()
+        if (d.isNaN() || d < lo || d > hi) fail(p, "phải nằm trong khoảng ${fmt(lo)}–${fmt(hi)}")
+        return d
+    }
+
+    private fun int(o: JSONObject, key: String, path: String, def: Int?, lo: Int, hi: Int): Int {
+        val d = num(o, key, path, def?.toDouble(), lo.toDouble(), hi.toDouble())
+        return wholeNumber(d, join(path, key))
+    }
+
+    private fun str(o: JSONObject, key: String, path: String, def: String?): String {
+        val p = join(path, key)
+        val v = o.opt(key)
+        if (v == null) return def ?: fail(p, "thiếu giá trị")
+        return v as? String ?: fail(p, "phải là chuỗi")
+    }
+
+    private fun bool(o: JSONObject, key: String, path: String, def: Boolean): Boolean {
+        val v = o.opt(key) ?: return def
+        return v as? Boolean ?: fail(join(path, key), "phải là true hoặc false")
+    }
+
+    private fun intRange(
+        o: JSONObject, key: String, path: String,
+        defMin: Int, defMax: Int, lo: Int, hi: Int
+    ): Pair<Int, Int> {
+        val v = o.opt(key) ?: return Pair(defMin, defMax)
+        val p = join(path, key)
+        if (v !is JSONArray || v.length() != 2) fail(p, "phải là mảng [min, max]")
+        val a = wholeNumber((v.opt(0) as? Number)?.toDouble() ?: fail("$p[0]", "phải là số"), "$p[0]")
+        val b = wholeNumber((v.opt(1) as? Number)?.toDouble() ?: fail("$p[1]", "phải là số"), "$p[1]")
+        if (a < lo || b > hi || a > b) fail(p, "cần $lo <= min <= max <= $hi")
+        return Pair(a, b)
+    }
+
+    /** Đổi thông báo của org.json thành "dòng X, cột Y" cho dễ tìm lỗi. */
+    private fun syntaxMessage(text: String, e: JSONException): String {
+        val raw = e.message ?: "lỗi cú pháp JSON"
+        val head = raw.substringBefore(" at character ").take(120)
+        val pos = Regex("at character (\\d+)").find(raw)?.groupValues?.get(1)?.toIntOrNull()
+        if (pos == null) return "Sai cú pháp JSON: $head"
+        val upto = text.substring(0, minOf(pos, text.length))
+        val line = upto.count { it == '\n' } + 1
+        val col = pos - (upto.lastIndexOf('\n') + 1) + 1
+        return "Sai cú pháp JSON (dòng $line, cột $col): $head"
     }
 }

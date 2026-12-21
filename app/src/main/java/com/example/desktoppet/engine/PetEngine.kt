@@ -1,1084 +1,493 @@
 package com.example.desktoppet.engine
 
-import kotlin.math.abs
 import kotlin.math.ceil
-import kotlin.math.hypot
-import kotlin.math.max
 import kotlin.random.Random
 
-/** Cung cấp số frame của từng clip mà không phụ thuộc Bitmap/Android. */
-interface ClipInfoProvider {
-    fun frameCount(clipName: String): Int
-}
-
-/** Bộ đếm số chuỗi hành động còn lại trước khi pet chuyển sang ăn. */
-class EatCounter(
-    private val config: EatConfig,
-    private val random: Random = Random.Default
-) {
-    var remainingSequences: Int = 1
-        private set
-    var lastSequenceDurationMs: Long = 0L
-        private set
-
-    init {
-        reset()
-    }
-
-    fun reset() {
-        remainingSequences = if (config.afterSeqMax <= config.afterSeqMin) {
-            config.afterSeqMin
-        } else {
-            random.nextInt(config.afterSeqMin, config.afterSeqMax + 1)
-        }
-    }
-
-    fun onAutonomousSequenceFinished(durationMs: Long) {
-        lastSequenceDurationMs = durationMs.coerceAtLeast(0L)
-        if (remainingSequences > 0) {
-            remainingSequences--
-        }
-    }
-
-    fun shouldEatNow(onFloor: Boolean): Boolean {
-        if (remainingSequences > 0) return false
-        return !config.onlyOnFloor || onFloor
-    }
-
-    fun computeRepeatCount(): Int {
-        val raw = if (lastSequenceDurationMs <= 0L) {
-            1
-        } else {
-            ceil(lastSequenceDurationMs.toDouble() / config.msPerRepeat.toDouble()).toInt()
-        }
-        return raw.coerceIn(config.repeatMin, config.repeatMax).coerceAtLeast(1)
-    }
-}
-
-/** Trạng thái hiển thị được ghi đè tại chỗ để tránh cấp phát object trong vòng lặp. */
-class PetRenderState {
-    var clipName: String = "stand"
-    var frameIndex: Int = 0
-    var x: Float = 0f
-    var y: Float = 0f
-    var rotationDeg: Float = 0f
-    var flipX: Boolean = false
-    var frameChanged: Boolean = true
-    var posChanged: Boolean = true
-    var fps: Int = 0
-}
-
-/** Lắng nghe sự kiện điều phối UI (mở bubble) từ engine. */
-interface PetEngineListener {
-    fun onOpenBubble()
+/** Cho engine biết mỗi clip có bao nhiêu frame (0 nếu không có). */
+interface ClipCatalog {
+    fun frameCount(clip: String): Int
 }
 
 /**
- * State machine thuần Kotlin điều khiển hành vi, di chuyển, trọng lực, vật lý và tương tác của pet.
+ * Bộ não + chuyển động của pet. Thuần Kotlin: không đụng Android, gọi [update] mỗi tick.
+ *
+ * Mô hình: pet là 1 hộp vuông bám trên chu vi hình chữ nhật (sàn/tường/trần) hoặc rơi tự do.
+ * Hành vi được chạy từ các "sequence" trong script; vòng lặp `until: arrived` là lúc pet di chuyển,
+ * `until: landed` là lúc pet rơi. Hiện trọng lực cố định hướng xuống (sàn = cạnh dưới).
  */
 class PetEngine(
-    private var script: BehaviorScript,
-    private val clipInfo: ClipInfoProvider,
-    private var packFps: Map<String, Float> = emptyMap(),
-    private var walkFacing: String = "left",
-    private var climbWall: String = "right",
-    private val random: Random = Random.Default
+    private val cfg: BehaviorConfig,
+    private val catalog: ClipCatalog,
+    private val packFps: Map<String, Float>,
+    private val rng: Random = Random.Default
 ) {
-    enum class Mode {
-        SEQUENCE,
-        HOLD_TAP_WAIT,
-        TAP_FEEDBACK,
-        PICKED_UP,
-        FALLING_DROP,
-        JUMPING,
-        THINKING
+    private enum class Role { STAND, CLING, CLING_ARRIVE, EAT, WALK, CLIMB, JUMP }
+
+    private companion object {
+        const val JUMP_AWAY_DP = 90f
+        const val MAX_STEP_MS = 100f
     }
 
-    val bounds = PlayBounds()
-    val renderState = PetRenderState()
-    var listener: PetEngineListener? = null
+    private val floor = Edge.BOTTOM
 
-    var gravityDir: GravityDir = GravityDir.DOWN
+    // ───────── đầu ra cho tầng vẽ ─────────
+    /** Góc trên-trái của hộp pet, tính từ góc trên-trái vùng di chuyển (px). */
+    val x: Float get() = offX + px
+    val y: Float get() = offY + py
+
+    var clip: String = "stand"
         private set
-    var currentEdge: Edge = Edge.BOTTOM
+    var frame: Int = 0
         private set
-    var currentOffset: Float = 0f
+    var flipX: Boolean = false
         private set
-    var mode: Mode = Mode.SEQUENCE
-        private set
-    var currentSeqName: String = "stand"
+    var angle: Float = 0f
         private set
 
-    private var density: Float = 1f
-    private var touchSlopPx: Float = 24f
-    private var powerSaveMode: Boolean = false
-    private var initialized: Boolean = false
-    private val speedMultipliers = HashMap<String, Float>().apply {
-        for (g in BehaviorScriptParser.SPEED_GROUP_NAMES) put(g, 1f)
-    }
+    // ───────── thiết lập từ bên ngoài ─────────
+    var walkFacingRight: Boolean = true
+    var climbWallLeft: Boolean = true
+    var powerSave: Boolean = false
+        set(value) {
+            field = value
+            updateStepCache()
+        }
 
-    private var cells: List<PerimeterCell> = emptyList()
-    private var eatCounter = EatCounter(script.brain.eat, random)
+    private val speedMul = HashMap<String, Float>()
+    private val groupOf = HashMap<String, String>()
 
-    // Trạng thái chạy sequence hiện tại.
-    private var seqSteps: List<SequenceStep> = emptyList()
-    private var stepIndex: Int = 0
-    private var currentClip: String = "stand"
-    private var frameIndex: Int = 0
-    private var frameAccumSec: Float = 0f
-    private var loopDone: Int = 0
-    private var targetLoops: Int = 1
-    private var reverseClip: Boolean = false
-    private var seqStartMs: Long = 0L
-    private var isAutonomousSeq: Boolean = false
+    // ───────── hình học ─────────
+    private var density = 1f
+    private var offX = 0f
+    private var offY = 0f
+    private var per = Perimeter(1f, 1f)
+    private var planner = Planner(per, floor, 96f, rng)
+    private var hasBounds = false
 
-    // Trạng thái di chuyển trên chu vi.
-    private var travelActive: Boolean = false
-    private var travelTarget: EdgePos = EdgePos(Edge.BOTTOM, 0f)
-    private var travelDir: Int = 1
-    private var lastWallMoveDir: Int = 1
-    private var lastCeilingMoveDir: Int = 1
-    private var lastWalkMoveDir: Int = 1
+    private var px = 0f
+    private var py = 0f
+    private var s = 0f
+    private var edge = Edge.BOTTOM
+    private var free = false
+    private var vx = 0f
+    private var vy = 0f
+    private var faceDir = 1
 
-    // Vật lý và tương tác chạm.
-    private val physics = PhysicsBody()
-    private val physicsResult = PhysicsResult()
-    private val dragTracker = DragVelocityTracker()
-    private var isShakeFling: Boolean = false
-    private var lastShakeTimeMs: Long = -10_000L
+    // ───────── chuỗi đang chạy ─────────
+    private var role = Role.STAND
+    private var steps: List<Step> = emptyList()
+    private var stepIdx = 0
+    private var stepClip = "stand"
+    private var stepLoop = false
+    private var stepUntil: Until? = null
+    private var stepUnsupported = false
+    private var stepFrames = 0
+    private var stepFrame = 0
+    private var frameAcc = 0f
+    private var loopsDone = 0
+    private var loopsTarget = 0
+    private var stepDone = false
+    private var stepFps = 12f
+    private var stepSpeed = 1f
 
-    private var touchDownTimeMs: Long = 0L
-    private var touchDownRawX: Float = 0f
-    private var touchDownRawY: Float = 0f
-    private var grabOffsetX: Float = 0f
-    private var grabOffsetY: Float = 0f
-    private var lastTapTimeMs: Long = -10_000L
-    private var tapFeedbackFramesLeft: Int = 0
+    // ───────── chuyến đi ─────────
+    private var goal: Target? = null
+    private var leg: Leg? = null
+    private var moveDir = 1
+    private var moveS0 = 0f
+    private var moveDist = 0f
+    private var moveDone = 0f
 
-    // Snapshot để khôi phục sau cú chạm ngắn (tap).
-    private var savedMode: Mode = Mode.SEQUENCE
-    private var savedSeqName: String = "stand"
-    private var savedStepIndex: Int = 0
-    private var savedClip: String = "stand"
-    private var savedFrameIndex: Int = 0
-    private var savedLoopDone: Int = 0
-    private var savedTargetLoops: Int = 1
-    private var savedReverseClip: Boolean = false
-    private var savedFlipX: Boolean = false
-    private var savedRotDeg: Float = 0f
-    private var savedIsAutonomous: Boolean = false
-    private var savedTravelActive: Boolean = false
-
-    // Hàng đợi sự kiện bubble & ngắt an toàn.
-    private var pendingOpenBubble: Boolean = false
-    private var safeInterruptRequested: Boolean = false
-    private var bubbleOpen: Boolean = false
-
-    // Theo dõi góc xoay / lật và FPS.
-    private var petX: Float = 0f
-    private var petY: Float = 0f
-    private var currentRotDeg: Float = 0f
-    private var currentFlipX: Boolean = false
-    private var lastReportedX: Int = Int.MIN_VALUE
-    private var lastReportedY: Int = Int.MIN_VALUE
-    private var lastReportedClip: String = ""
-    private var lastReportedFrame: Int = -1
-    private var lastReportedFlip: Boolean = false
-    private var lastReportedRot: Float = Float.NaN
-
-    private var fpsWindowStartMs: Long = 0L
-    private var fpsFrameCounter: Int = 0
-    private var measuredFps: Int = 0
-
-    private val tmpPair = FloatArray(2)
-    private val tmpVel = FloatArray(2)
+    // ───────── não ─────────
+    private var eatCounter = randRange(cfg.eatAfterMin, cfg.eatAfterMax)
+    private var eatRepeat = 1
+    private var actionMs = 0f
+    private var lastActionMs = 0f
 
     init {
-        startSequence("stand", nowMs = 0L, autonomous = true)
+        for ((g, list) in cfg.speedGroups) {
+            for (c in list) groupOf[c] = g
+        }
     }
 
-    fun configureEnvironment(
-        widthPx: Float,
-        heightPx: Float,
-        petSizePx: Float,
-        density: Float,
-        touchSlopPx: Float
+    // ───────────────────────── API ─────────────────────────
+
+    /**
+     * Đặt vùng di chuyển. [areaW]×[areaH] là vùng pet được phép đứng (đã trừ thanh hệ thống),
+     * [petSize] là cạnh hộp pet. Các pad là phần viền trong suốt của sprite: cho hộp lấn ra ngoài
+     * vùng bấy nhiêu để phần nhìn thấy của pet chạm đúng tường/trần/sàn.
+     */
+    fun setBounds(
+        areaW: Float, areaH: Float, petSize: Float, density: Float,
+        padSide: Float, padTop: Float, padBottom: Float
     ) {
-        val hadInit = initialized
-        this.density = density.coerceAtLeast(0.5f)
-        this.touchSlopPx = touchSlopPx.coerceAtLeast(8f)
+        val oldEdge = edge
+        val oldPer = per
+        val oldLen = oldPer.len(oldEdge)
+        val oldFrac = if (hasBounds && oldLen > 0f) (s - oldPer.start(oldEdge)) / oldLen else 0.5f
 
-        val oldEdgeLen = bounds.edgeLength(currentEdge)
-        val frac = if (oldEdgeLen > 1f) (currentOffset / oldEdgeLen).coerceIn(0f, 1f) else 0.5f
+        this.density = density
+        offX = -padSide
+        offY = -padTop
+        per = Perimeter(areaW - petSize + 2f * padSide, areaH - petSize + padTop + padBottom)
+        planner = Planner(per, floor, cfg.cellDp * density, rng)
 
-        bounds.widthPx = widthPx.coerceAtLeast(petSizePx)
-        bounds.heightPx = heightPx.coerceAtLeast(petSizePx)
-        bounds.petSizePx = petSizePx.coerceAtLeast(16f)
-
-        cells = Planner.buildCells(bounds, script.global.cellDp * this.density)
-
-        if (!hadInit) {
-            initialized = true
-            currentEdge = gravityDir.floorEdge
-            currentOffset = bounds.edgeLength(currentEdge) * 0.5f
-            syncXYFromEdge()
-        } else if (isClingingMode()) {
-            currentOffset = frac * bounds.edgeLength(currentEdge)
-            syncXYFromEdge()
+        if (!hasBounds) {
+            hasBounds = true
+            edge = floor
+            s = per.sOf(floor, per.w / 2f, per.h)
+        } else if (free) {
+            free = false
+            edge = floor
+            s = per.sOf(floor, px.coerceIn(0f, per.w), per.h)
         } else {
-            petX = petX.coerceIn(0f, bounds.maxX)
-            petY = petY.coerceIn(0f, bounds.maxY)
+            s = per.start(edge) + oldFrac.coerceIn(0f, 1f) * per.len(edge)
         }
-        updateOrientationForCurrentEdge()
-        forceDirty()
+        syncPos()
+        leg = null
+        goal = null
+        decide()
+        refreshOutput()
     }
 
-    fun updateScript(newScript: BehaviorScript, nowMs: Long) {
-        this.script = newScript
-        this.eatCounter = EatCounter(newScript.brain.eat, random)
-        this.cells = Planner.buildCells(bounds, newScript.global.cellDp * density)
-        travelActive = false
-        pendingOpenBubble = false
-        safeInterruptRequested = false
-        if (!bubbleOpen && mode != Mode.PICKED_UP && mode != Mode.HOLD_TAP_WAIT) {
-            startIdleClingSequence(nowMs)
+    /** Hệ số tốc độ của một nhóm (stand/walk/climb/eat/interact), 0.5–2. */
+    fun setSpeed(group: String, mult: Float) {
+        speedMul[group] = mult.coerceIn(0.5f, 2f)
+        updateStepCache()
+    }
+
+    fun update(dtMs: Float) {
+        if (!hasBounds || dtMs <= 0f) return
+        val dt = if (dtMs > MAX_STEP_MS) MAX_STEP_MS else dtMs
+        actionMs += dt
+        advanceAnimation(dt)
+        advanceMotion(dt)
+        var guard = 0
+        while (stepDone && guard < 8) {
+            guard++
+            beginStep(stepIdx + 1)
         }
-        forceDirty()
+        refreshOutput()
     }
 
-    fun updatePackMeta(walkFacing: String, climbWall: String, packFps: Map<String, Float>) {
-        this.walkFacing = walkFacing
-        this.climbWall = climbWall
-        this.packFps = packFps
-        updateOrientationForCurrentEdge()
-        forceDirty()
-    }
+    // ───────────────────────── não ─────────────────────────
 
-    fun setSpeedMultiplier(group: String, multiplier: Float) {
-        speedMultipliers[group] = multiplier.coerceIn(0.5f, 2.0f)
-    }
+    private fun randRange(a: Int, b: Int): Int = if (b <= a) a else rng.nextInt(a, b + 1)
 
-    fun setPowerSaveMode(enabled: Boolean) {
-        powerSaveMode = enabled
-    }
-
-    fun getEffectiveMoveHz(): Int = script.effectiveMoveHz(powerSaveMode)
-
-    fun isBubbleOpen(): Boolean = bubbleOpen
-
-    fun getEatCounter(): EatCounter = eatCounter
-
-    fun placeOnEdgeForTest(edge: Edge, offset: Float) {
-        currentEdge = edge
-        currentOffset = offset.coerceIn(0f, bounds.edgeLength(edge))
-        syncXYFromEdge()
-        updateOrientationForCurrentEdge()
-        forceDirty()
-    }
-
-    /** Đổi hướng trọng lực: giữ nguyên cạnh đang bám, không rơi. */
-    fun setGravity(newGravity: GravityDir, nowMs: Long) {
-        if (newGravity == gravityDir) return
-        gravityDir = newGravity
-
-        if (isClingingMode()) {
-            // Giữ nguyên vị trí bám cạnh; đổi clip nếu cạnh cũ không còn là sàn.
-            val nowFloor = gravityDir.isFloor(currentEdge)
-            if (!nowFloor) {
-                travelActive = false
-                when (currentSeqName) {
-                    "stand", "eat" -> {
-                        safeInterruptRequested = false
-                        startSequence("stand_cling", nowMs, autonomous = true)
-                    }
-                    "walk" -> {
-                        safeInterruptRequested = false
-                        startSequence("stand_cling", nowMs, autonomous = true)
-                    }
-                    "climb" -> {
-                        // Tiếp tục bám theo cạnh hiện tại.
-                    }
-                    else -> {
-                        // Đang think hoặc tap feedback: giữ trạng thái, chỉ xoay sprite.
-                    }
-                }
-            } else if (currentSeqName == "stand_cling") {
-                startSequence("stand", nowMs, autonomous = true)
-            } else if (currentSeqName == "climb") {
-                travelActive = false
-                startSequence("stand", nowMs, autonomous = true)
+    private fun decide() {
+        actionMs = 0f
+        val canEat = !free && (!cfg.eatOnlyOnFloor || edge == floor)
+        if (eatCounter <= 0 && canEat) {
+            startEat()
+            return
+        }
+        var total = 0f
+        for (c in cfg.choices) total += c.weight
+        var r = rng.nextFloat() * total
+        var pick = cfg.choices[0].action
+        for (c in cfg.choices) {
+            r -= c.weight
+            if (r <= 0f) {
+                pick = c.action
+                break
             }
-            updateOrientationForCurrentEdge()
-        } else if (mode == Mode.PICKED_UP || mode == Mode.FALLING_DROP || mode == Mode.JUMPING) {
-            currentRotDeg = gravityDir.uprightRotationDeg
         }
-        forceDirty()
+        if (pick == "travel" && startTravel()) return
+        startStand()
     }
 
-    fun onTouchDown(rawX: Float, rawY: Float, timeMs: Long): Boolean {
-        if (bubbleOpen || mode == Mode.THINKING) return false
-        if (mode == Mode.HOLD_TAP_WAIT || mode == Mode.PICKED_UP) return true
+    private fun startStand() {
+        leg = null
+        goal = null
+        if (edge == floor) startSequence(Role.STAND, "stand", false)
+        else startSequence(Role.CLING, "stand_cling", false)
+    }
 
-        saveCurrentSnapshot()
-        mode = Mode.HOLD_TAP_WAIT
-        touchDownTimeMs = timeMs
-        touchDownRawX = rawX
-        touchDownRawY = rawY
-        grabOffsetX = rawX - petX
-        grabOffsetY = rawY - petY
-        dragTracker.clear()
-        dragTracker.addSample(rawX, rawY, timeMs)
+    private fun startEat() {
+        leg = null
+        goal = null
+        val n = ceil(lastActionMs / cfg.msPerRepeat).toInt()
+        eatRepeat = n.coerceIn(cfg.eatRepeatMin, cfg.eatRepeatMax)
+        startSequence(Role.EAT, "eat", false)
+    }
 
-        // Phát ngay nhat_len khi chạm xuống.
-        seqSteps = script.sequences["pickup"] ?: listOf(SequenceStep.PlayOnce("nhat_len"))
-        stepIndex = 0
-        currentSeqName = "pickup"
-        setClip("nhat_len", reverse = false)
-        currentRotDeg = gravityDir.uprightRotationDeg
-        currentFlipX = false
+    private fun startTravel(): Boolean {
+        val t = planner.pickTarget(s, cfg.floorChance) ?: return false
+        val first = planner.nextLeg(edge, s, t) ?: return false
+        goal = t
+        startLeg(first)
         return true
     }
 
-    fun onTouchMove(rawX: Float, rawY: Float, timeMs: Long) {
-        if (mode == Mode.HOLD_TAP_WAIT) {
-            val dist = hypot(rawX - touchDownRawX, rawY - touchDownRawY)
-            if (dist > touchSlopPx) {
-                promoteToPickedUp(timeMs)
+    private fun startLeg(l: Leg) {
+        leg = l
+        when (l) {
+            is WalkLeg -> {
+                moveDir = l.dir
+                moveS0 = s
+                moveDist = l.dist
+                moveDone = 0f
+                // Đi tới góc rồi leo luôn thì bỏ clip quay lại (xoay_lai) ở cuối.
+                val chain = (goal?.edge ?: floor) != floor
+                startSequence(Role.WALK, "walk", chain)
             }
-        }
-        if (mode == Mode.PICKED_UP) {
-            petX = (rawX - grabOffsetX).coerceIn(0f, bounds.maxX)
-            petY = (rawY - grabOffsetY).coerceIn(0f, bounds.maxY)
-            dragTracker.addSample(rawX, rawY, timeMs)
+            is ClimbLeg -> {
+                if (edge == floor) {
+                    s = if (l.dir > 0) per.end(floor) else per.start(floor)
+                }
+                moveDir = l.dir
+                moveS0 = s
+                moveDist = l.dist
+                moveDone = 0f
+                edge = per.edgeAt(s, l.dir)
+                if (edge == Edge.TOP) faceDir = l.dir
+                syncPos()
+                startSequence(Role.CLIMB, "climb", false)
+            }
+            is JumpLeg -> startSequence(Role.JUMP, "jump", false)
         }
     }
 
-    fun onTouchUp(rawX: Float, rawY: Float, timeMs: Long) {
-        when (mode) {
-            Mode.PICKED_UP -> {
-                dragTracker.addSample(rawX, rawY, timeMs)
-                val maxThrowPx = 1800f * density
-                dragTracker.computeVelocity(maxThrowPx, tmpVel)
-                startDrop(
-                    vx = tmpVel[0],
-                    vy = tmpVel[1],
-                    isShake = false,
-                    seqName = "drop",
-                    nowMs = timeMs
-                )
+    private fun continueRoute() {
+        val g = goal
+        if (g == null) {
+            finishAction(false)
+            return
+        }
+        val next = planner.nextLeg(edge, s, g)
+        if (next != null) {
+            startLeg(next)
+            return
+        }
+        // Tới đích. Ở tường/trần thì bám thêm một chuỗi stand_cling rồi mới chọn việc mới.
+        goal = null
+        leg = null
+        if (g.edge != floor && edge != floor) startSequence(Role.CLING_ARRIVE, "stand_cling", false)
+        else finishAction(false)
+    }
+
+    private fun finishAction(ate: Boolean) {
+        leg = null
+        goal = null
+        if (ate) {
+            eatCounter = randRange(cfg.eatAfterMin, cfg.eatAfterMax)
+        } else {
+            lastActionMs = actionMs
+            eatCounter--
+        }
+        decide()
+    }
+
+    private fun onSequenceEnd() {
+        when (role) {
+            Role.WALK, Role.CLIMB, Role.JUMP -> continueRoute()
+            Role.EAT -> finishAction(true)
+            Role.STAND, Role.CLING, Role.CLING_ARRIVE -> finishAction(false)
+        }
+    }
+
+    // ───────────────────────── chạy sequence ─────────────────────────
+
+    private fun startSequence(r: Role, name: String, trimmed: Boolean) {
+        role = r
+        val sq = cfg.sequences[name]!!
+        steps = if (trimmed) sq.trimmed else sq.steps
+        beginStep(0)
+    }
+
+    private fun beginStep(i: Int) {
+        stepIdx = i
+        stepDone = false
+        if (i >= steps.size) {
+            onSequenceEnd()
+            return
+        }
+        frameAcc = 0f
+        stepFrame = 0
+        loopsDone = 0
+        when (val st = steps[i]) {
+            is Step.Once -> {
+                stepClip = st.clip
+                stepLoop = false
+                stepUntil = null
+                loopsTarget = 0
             }
-            Mode.HOLD_TAP_WAIT -> {
-                // Chạm ngắn: không tách khỏi cạnh.
-                if (timeMs - lastTapTimeMs <= script.touch.doubleTapMs) {
-                    lastTapTimeMs = -10_000L
-                    restoreSnapshot()
-                    requestOpenBubble(timeMs)
-                } else {
-                    lastTapTimeMs = timeMs
-                    mode = Mode.TAP_FEEDBACK
-                    tapFeedbackFramesLeft = (3 - frameIndex).coerceAtLeast(1)
-                    if (isClingingMode()) {
-                        syncXYFromEdge()
-                    }
+            is Step.Loop -> {
+                stepClip = st.clip
+                stepLoop = true
+                stepUntil = st.until
+                loopsTarget = when {
+                    st.until != null -> 0
+                    st.eatRepeat -> eatRepeat
+                    st.min >= st.max -> st.min
+                    else -> rng.nextInt(st.min, st.max + 1)
                 }
+            }
+        }
+        stepFrames = catalog.frameCount(stepClip)
+        stepUnsupported = when (stepUntil) {
+            null -> false
+            Until.ARRIVED -> !(leg is WalkLeg || leg is ClimbLeg)
+            Until.LANDED -> leg !is JumpLeg
+            else -> true
+        }
+        updateStepCache()
+        if (stepUntil == Until.LANDED && leg is JumpLeg) startFall()
+        if (stepFrames <= 0) stepDone = true
+    }
+
+    private fun updateStepCache() {
+        val g = groupOf[stepClip]
+        stepSpeed = if (g != null) (speedMul[g] ?: 1f) else 1f
+        var f = cfg.clipFps[stepClip] ?: packFps[stepClip] ?: cfg.defaultFps
+        f *= stepSpeed
+        if (powerSave) f *= 0.5f
+        stepFps = if (f < 1f) 1f else f
+    }
+
+    private fun advanceAnimation(dt: Float) {
+        if (stepDone) return
+        if (stepFrames <= 0) {
+            stepDone = true
+            return
+        }
+        frameAcc += dt
+        val frameMs = 1000f / stepFps
+        while (frameAcc >= frameMs && !stepDone) {
+            frameAcc -= frameMs
+            stepFrame++
+            if (stepFrame >= stepFrames) {
+                if (!stepLoop) {
+                    stepFrame = stepFrames - 1
+                    stepDone = true
+                } else {
+                    stepFrame = 0
+                    loopsDone++
+                    if (loopsTarget > 0 && loopsDone >= loopsTarget) stepDone = true
+                    else if (stepUnsupported && loopsDone >= 1) stepDone = true
+                }
+            }
+        }
+    }
+
+    // ───────────────────────── chuyển động ─────────────────────────
+
+    private fun advanceMotion(dt: Float) {
+        if (stepDone) return
+        when (stepUntil) {
+            Until.ARRIVED -> moveAlong(dt)
+            Until.LANDED -> {
+                if (free) fall(dt)
             }
             else -> Unit
         }
     }
 
-    fun onTouchCancel(timeMs: Long) {
-        if (mode == Mode.PICKED_UP) {
-            startDrop(0f, 0f, isShake = false, seqName = "drop", nowMs = timeMs)
-        } else if (mode == Mode.HOLD_TAP_WAIT) {
-            restoreSnapshot()
-        }
-    }
-
-    /** Kích hoạt bởi cảm biến gia tốc tuyến tính khi vượt ngưỡng lắc. */
-    fun onShake(screenAx: Float, screenAy: Float, nowMs: Long): Boolean {
-        if (nowMs - lastShakeTimeMs < script.shake.cooldownMs) return false
-        if (bubbleOpen || mode == Mode.PICKED_UP || mode == Mode.HOLD_TAP_WAIT || mode == Mode.THINKING) {
-            return false
-        }
-        // Chỉ áp dụng cho stand, stand_climb, climb, walk, eat.
-        if (mode != Mode.SEQUENCE && mode != Mode.TAP_FEEDBACK) return false
-        val allowedSeq = currentSeqName == "stand" ||
-            currentSeqName == "stand_cling" ||
-            currentSeqName == "walk" ||
-            currentSeqName == "climb" ||
-            currentSeqName == "eat"
-        if (!allowedSeq && mode != Mode.TAP_FEEDBACK) return false
-
-        lastShakeTimeMs = nowMs
-        travelActive = false
-        safeInterruptRequested = false
-
-        val maxFlingPx = 1600f * density
-        val basePxPerAccel = 100f * density * script.shake.flingScale
-        var vx = (-screenAx * basePxPerAccel).coerceIn(-maxFlingPx, maxFlingPx)
-        var vy = (-screenAy * basePxPerAccel).coerceIn(-maxFlingPx, maxFlingPx)
-
-        // Đẩy nhẹ pet tách khỏi cạnh vào phía trong màn hình để hiệu ứng văng rõ ràng.
-        val nudgePx = 220f * density
-        val inwardX = currentEdge.inwardX()
-        val inwardY = currentEdge.inwardY()
-        if (vx * inwardX + vy * inwardY < nudgePx) {
-            vx += inwardX * nudgePx
-            vy += inwardY * nudgePx
-        }
-        petX = (petX + inwardX * 2f).coerceIn(0f, bounds.maxX)
-        petY = (petY + inwardY * 2f).coerceIn(0f, bounds.maxY)
-
-        startDrop(vx, vy, isShake = true, seqName = script.shake.sequence, nowMs = nowMs)
-        return true
-    }
-
-    /** Đóng bubble -> chạy end_thinking rồi trở lại stand. */
-    fun onBubbleClosed(nowMs: Long) {
-        if (!bubbleOpen && !pendingOpenBubble) return
-        bubbleOpen = false
-        pendingOpenBubble = false
-        if (mode == Mode.THINKING) {
-            val step = seqSteps.getOrNull(stepIndex)
-            if (step is SequenceStep.LoopUntil && step.until == UntilEvent.BUBBLE_CLOSED) {
-                advanceStep(nowMs)
-            } else {
-                // Nếu đang ở start_thinking thì nhảy sang bước cuối (end_thinking).
-                val endIdx = seqSteps.indexOfLast { it is SequenceStep.PlayOnce }
-                if (endIdx > stepIndex) {
-                    stepIndex = endIdx
-                    enterCurrentStep(nowMs)
-                } else {
-                    startIdleClingSequence(nowMs)
-                }
+    private fun moveAlong(dt: Float) {
+        val l = leg
+        if (l !is WalkLeg && l !is ClimbLeg) return
+        if (moveDone < moveDist) {
+            val dp = if (l is WalkLeg) cfg.walkDp else cfg.climbDp
+            moveDone += dp * density * stepSpeed * dt / 1000f
+            if (moveDone > moveDist) moveDone = moveDist
+            s = per.norm(moveS0 + moveDir * moveDone)
+            if (l is ClimbLeg) {
+                val ge = goal?.edge
+                edge = if (moveDone >= moveDist && ge != null) ge else per.edgeAt(s, moveDir)
             }
+            if (edge == Edge.TOP) faceDir = moveDir
+            syncPos()
+        }
+        if (moveDone >= moveDist) stepDone = true
+    }
+
+    private fun startFall() {
+        px = per.x(s)
+        py = per.y(s)
+        val away = JUMP_AWAY_DP * density
+        vx = when (edge) {
+            Edge.LEFT -> away
+            Edge.RIGHT -> -away
+            else -> 0f
+        }
+        vy = 0f
+        free = true
+    }
+
+    private fun fall(dt: Float) {
+        val sec = dt / 1000f
+        vy += cfg.gravityDp * density * sec
+        px += vx * sec
+        py += vy * sec
+        if (px < 0f) {
+            px = 0f
+            vx = 0f
+        } else if (px > per.w) {
+            px = per.w
+            vx = 0f
+        }
+        if (py >= per.h) {
+            py = per.h
+            free = false
+            edge = floor
+            s = per.sOf(floor, px, py)
+            vx = 0f
+            vy = 0f
+            syncPos()
+            stepDone = true
         }
     }
 
-    fun requestOpenBubble(nowMs: Long) {
-        if (bubbleOpen || mode == Mode.THINKING) return
-        pendingOpenBubble = true
+    private fun syncPos() {
+        px = per.x(s)
+        py = per.y(s)
+    }
 
-        when (mode) {
-            Mode.SEQUENCE -> {
-                if (!gravityDir.isFloor(currentEdge)) {
-                    // Đang bám tường/trần: nhảy xuống sàn xong mới mở bubble.
-                    travelActive = false
-                    startJumpToFloor(nowMs)
-                } else if (currentSeqName == "stand" || currentSeqName == "stand_cling") {
-                    safeInterruptRequested = true
-                } else if (currentSeqName == "walk" || currentSeqName == "eat") {
-                    travelActive = false
-                    safeInterruptRequested = true
-                } else {
-                    enterThinkingMode(nowMs)
-                }
-            }
-            Mode.TAP_FEEDBACK -> {
-                restoreSnapshot()
-                requestOpenBubble(nowMs)
-            }
-            else -> {
-                // Đang rơi/nhảy: chờ chạm đất xong sẽ tự mở bubble.
-            }
+    // ───────────────────────── đầu ra ─────────────────────────
+
+    private fun refreshOutput() {
+        clip = stepClip
+        val n = stepFrames
+        var f = stepFrame
+        if (n > 0) {
+            if (f >= n) f = n - 1
+            if (isReversed()) f = n - 1 - f
         }
-    }
+        frame = f
 
-    fun step(dtSecRaw: Float, nowMs: Long): PetRenderState {
-        val dtSec = dtSecRaw.coerceIn(0f, 0.05f)
-
-        // Kiểm tra giữ tay đủ thời gian -> nhấc thật.
-        if (mode == Mode.HOLD_TAP_WAIT && nowMs - touchDownTimeMs >= script.touch.holdMs) {
-            promoteToPickedUp(nowMs)
-        }
-
-        // Cập nhật vật lý khi đang bay/rơi/nhảy.
-        if (mode == Mode.FALLING_DROP || mode == Mode.JUMPING) {
-            val gravPx = script.global.gravityDp * density
-            val bounceOnFloorThreshold = if (mode == Mode.FALLING_DROP && isShakeFling) {
-                220f * density
-            } else {
-                0f
-            }
-            physics.step(
-                dtSec = dtSec,
-                gravity = gravityDir,
-                gravityPxPerSec2 = gravPx,
-                bounds = bounds,
-                bounceFactor = 0.3f,
-                bounceOnFloorIfFasterThanPx = bounceOnFloorThreshold,
-                outResult = physicsResult
-            )
-            petX = physics.x
-            petY = physics.y
-            currentRotDeg = gravityDir.uprightRotationDeg
-            if (physicsResult.landed) {
-                handleLandedOnFloor(nowMs)
-            }
-        } else if (mode == Mode.SEQUENCE && travelActive && isMovingStep()) {
-            stepTravelMovement(dtSec, nowMs)
-        }
-
-        // Cập nhật bộ đếm frame animation theo fps thực tế của clip hiện tại.
-        val fps = script.effectiveFps(currentClip, packFps, speedMultipliers, powerSaveMode)
-        val frameInterval = 1f / fps
-        frameAccumSec += dtSec
-        val frameCount = max(1, clipInfo.frameCount(currentClip))
-
-        while (frameAccumSec >= frameInterval) {
-            frameAccumSec -= frameInterval
-            advanceOneFrame(frameCount, nowMs)
-        }
-
-        // Tính FPS đo được mỗi 1 giây.
-        if (fpsWindowStartMs == 0L) fpsWindowStartMs = nowMs
-        val elapsedFps = nowMs - fpsWindowStartMs
-        if (elapsedFps >= 1000L) {
-            measuredFps = ((fpsFrameCounter * 1000L) / elapsedFps.coerceAtLeast(1L)).toInt()
-            fpsFrameCounter = 0
-            fpsWindowStartMs = nowMs
-        }
-
-        val intX = petX.toInt()
-        val intY = petY.toInt()
-        val frameDirty = currentClip != lastReportedClip ||
-            frameIndex != lastReportedFrame ||
-            currentFlipX != lastReportedFlip ||
-            currentRotDeg != lastReportedRot
-        val posDirty = intX != lastReportedX || intY != lastReportedY
-
-        if (frameDirty) {
-            fpsFrameCounter++
-            lastReportedClip = currentClip
-            lastReportedFrame = frameIndex
-            lastReportedFlip = currentFlipX
-            lastReportedRot = currentRotDeg
-        }
-        if (posDirty) {
-            lastReportedX = intX
-            lastReportedY = intY
-        }
-
-        renderState.clipName = currentClip
-        renderState.frameIndex = frameIndex
-        renderState.x = petX
-        renderState.y = petY
-        renderState.rotationDeg = currentRotDeg
-        renderState.flipX = currentFlipX
-        renderState.frameChanged = frameDirty
-        renderState.posChanged = posDirty
-        renderState.fps = measuredFps
-        return renderState
-    }
-
-    private fun isClingingMode(): Boolean {
-        return mode == Mode.SEQUENCE || mode == Mode.THINKING || mode == Mode.TAP_FEEDBACK
-    }
-
-    private fun isMovingStep(): Boolean {
-        val step = seqSteps.getOrNull(stepIndex) ?: return false
-        return step is SequenceStep.LoopUntil && step.until == UntilEvent.ARRIVED
-    }
-
-    private fun promoteToPickedUp(nowMs: Long) {
-        mode = Mode.PICKED_UP
-        travelActive = false
-        pendingOpenBubble = false
-        safeInterruptRequested = false
-        isShakeFling = false
-        currentSeqName = "pickup"
-        seqSteps = script.sequences["pickup"] ?: listOf(
-            SequenceStep.PlayOnce("nhat_len"),
-            SequenceStep.LoopUntil("lo_lung", UntilEvent.RELEASED)
-        )
-        // Giữ nguyên tiến độ nhat_len hiện tại để mượt hơn.
-        currentRotDeg = gravityDir.uprightRotationDeg
-        currentFlipX = false
-        seqStartMs = nowMs
-    }
-
-    private fun startDrop(vx: Float, vy: Float, isShake: Boolean, seqName: String, nowMs: Long) {
-        mode = Mode.FALLING_DROP
-        isShakeFling = isShake
-        physics.reset(petX, petY, vx, vy)
-        currentSeqName = seqName
-        seqSteps = script.sequences[seqName] ?: script.sequences["drop"] ?: listOf(
-            SequenceStep.LoopUntil("lo_lung", UntilEvent.LANDED),
-            SequenceStep.PlayOnce("tiep_dat_nhat")
-        )
-        stepIndex = 0
-        isAutonomousSeq = false
-        currentRotDeg = gravityDir.uprightRotationDeg
-        currentFlipX = false
-        enterCurrentStep(nowMs)
-    }
-
-    private fun startJumpToFloor(nowMs: Long) {
-        mode = Mode.JUMPING
-        val inwardX = currentEdge.inwardX()
-        val inwardY = currentEdge.inwardY()
-        // Đẩy nhẹ vào trong màn hình để tránh dính lại mép tường khi bắt đầu rơi.
-        val nudgeDist = 4f
-        val nudgeSpeed = if (gravityDir.isCeiling(currentEdge)) 0f else 90f * density
-        petX = (petX + inwardX * nudgeDist).coerceIn(0f, bounds.maxX)
-        petY = (petY + inwardY * nudgeDist).coerceIn(0f, bounds.maxY)
-        physics.reset(petX, petY, inwardX * nudgeSpeed, inwardY * nudgeSpeed)
-
-        currentSeqName = "jump"
-        seqSteps = script.sequences["jump"] ?: listOf(
-            SequenceStep.PlayOnce("push"),
-            SequenceStep.LoopUntil("fall", UntilEvent.LANDED),
-            SequenceStep.PlayOnce("dap_dat_climb")
-        )
-        stepIndex = 0
-        isAutonomousSeq = false
-        currentRotDeg = gravityDir.uprightRotationDeg
-        currentFlipX = if (gravityDir.isWall(currentEdge)) {
-            SpriteTransform.computeWallFlipX(currentEdge, gravityDir, climbWall)
-        } else {
-            false
-        }
-        enterCurrentStep(nowMs)
-    }
-
-    private fun handleLandedOnFloor(nowMs: Long) {
-        currentEdge = gravityDir.floorEdge
-        currentOffset = bounds.projectOntoEdge(currentEdge, petX, petY)
-        syncXYFromEdge()
-        currentRotDeg = gravityDir.uprightRotationDeg
-
-        val step = seqSteps.getOrNull(stepIndex)
-        if (step is SequenceStep.LoopUntil && step.until == UntilEvent.LANDED) {
-            advanceStep(nowMs)
-        } else if (step is SequenceStep.PlayOnce && step.clip == "push") {
-            // Đã chạm sàn sớm ngay trong lúc push: nhảy sang clip tiếp đất.
-            val landIdx = seqSteps.indexOfLast { it is SequenceStep.PlayOnce }
-            if (landIdx > stepIndex) {
-                stepIndex = landIdx
-                enterCurrentStep(nowMs)
-            } else {
-                onSequenceCompleted(nowMs)
-            }
-        }
-    }
-
-    private fun enterThinkingMode(nowMs: Long) {
-        pendingOpenBubble = false
-        safeInterruptRequested = false
-        travelActive = false
-        bubbleOpen = true
-        mode = Mode.THINKING
-        currentRotDeg = gravityDir.uprightRotationDeg
-        currentFlipX = false
-        startSequence("think", nowMs, autonomous = false)
-        listener?.onOpenBubble()
-    }
-
-    private fun startSequence(name: String, nowMs: Long, autonomous: Boolean) {
-        currentSeqName = name
-        seqSteps = script.sequences[name] ?: listOf(SequenceStep.LoopTimes("stand", 1, 1))
-        stepIndex = 0
-        seqStartMs = nowMs
-        isAutonomousSeq = autonomous
-        enterCurrentStep(nowMs)
-    }
-
-    private fun enterCurrentStep(nowMs: Long) {
-        val step = seqSteps.getOrNull(stepIndex) ?: run {
-            onSequenceCompleted(nowMs)
+        if (free) {
+            flipX = false
+            angle = 0f
             return
         }
-        loopDone = 0
-        targetLoops = when (step) {
-            is SequenceStep.PlayOnce -> 1
-            is SequenceStep.LoopTimes -> {
-                if (step.isEatRepeat) {
-                    eatCounter.computeRepeatCount()
-                } else if (step.maxTimes <= step.minTimes) {
-                    step.minTimes
-                } else {
-                    random.nextInt(step.minTimes, step.maxTimes + 1)
-                }
+        when (edge) {
+            Edge.BOTTOM -> {
+                angle = 0f
+                // Sprite vẽ nhìn về walkFacing; đi ngược hướng đó thì lật ngang.
+                flipX = if (leg is WalkLeg) ((moveDir < 0) != walkFacingRight) else false
             }
-            is SequenceStep.LoopUntil -> Int.MAX_VALUE
-        }
-        val useReverse = (step.clip == "climb") && gravityDir.isWall(currentEdge) &&
-            SpriteTransform.computeWallReverse(travelDir, currentEdge, gravityDir)
-        setClip(step.clip, reverse = useReverse)
-        updateOrientationForCurrentEdge()
-    }
-
-    private fun setClip(clipName: String, reverse: Boolean) {
-        currentClip = clipName
-        reverseClip = reverse
-        frameAccumSec = 0f
-        val count = max(1, clipInfo.frameCount(clipName))
-        frameIndex = if (reverse) count - 1 else 0
-    }
-
-    private fun advanceOneFrame(frameCount: Int, nowMs: Long) {
-        if (mode == Mode.TAP_FEEDBACK) {
-            tapFeedbackFramesLeft--
-            if (frameIndex < frameCount - 1) frameIndex++
-            if (tapFeedbackFramesLeft <= 0) {
-                restoreSnapshot()
+            Edge.LEFT -> {
+                angle = 0f
+                flipX = !climbWallLeft
             }
-            return
-        }
-
-        val reachedEnd = if (reverseClip) {
-            if (frameIndex > 0) {
-                frameIndex--
-                false
-            } else {
-                true
+            Edge.RIGHT -> {
+                angle = 0f
+                flipX = climbWallLeft
             }
-        } else {
-            if (frameIndex < frameCount - 1) {
-                frameIndex++
-                false
-            } else {
-                true
-            }
-        }
-
-        if (!reachedEnd) return
-
-        val step = seqSteps.getOrNull(stepIndex) ?: return
-        when (step) {
-            is SequenceStep.PlayOnce -> {
-                // Nếu đã chạm đất sớm trong lúc play push/drop, chuyển bình thường.
-                advanceStep(nowMs)
-            }
-            is SequenceStep.LoopTimes -> {
-                loopDone++
-                // Nếu đang chờ mở bubble, dừng ở cuối vòng lặp hiện tại.
-                if (safeInterruptRequested && pendingOpenBubble) {
-                    handleSafeInterruptAtStepBoundary(nowMs)
-                    return
-                }
-                if (loopDone >= targetLoops) {
-                    advanceStep(nowMs)
-                } else {
-                    frameIndex = if (reverseClip) frameCount - 1 else 0
-                }
-            }
-            is SequenceStep.LoopUntil -> {
-                if (safeInterruptRequested && pendingOpenBubble) {
-                    handleSafeInterruptAtStepBoundary(nowMs)
-                    return
-                }
-                frameIndex = if (reverseClip) frameCount - 1 else 0
+            Edge.TOP -> {
+                // Trần: xoay 90° để đầu hướng theo chiều đi, mặt bám tường quay lên trên.
+                val right = faceDir > 0
+                angle = if (right) 90f else -90f
+                flipX = (right && !climbWallLeft) || (!right && climbWallLeft)
             }
         }
     }
 
-    private fun handleSafeInterruptAtStepBoundary(nowMs: Long) {
-        safeInterruptRequested = false
-        when (currentSeqName) {
-            "walk" -> {
-                val endIdx = seqSteps.indexOfLast { it is SequenceStep.PlayOnce }
-                if (endIdx > stepIndex) {
-                    stepIndex = endIdx
-                    enterCurrentStep(nowMs)
-                } else {
-                    enterThinkingMode(nowMs)
-                }
-            }
-            "eat" -> {
-                val endIdx = seqSteps.indexOfLast { it is SequenceStep.PlayOnce }
-                if (endIdx > stepIndex) {
-                    stepIndex = endIdx
-                    enterCurrentStep(nowMs)
-                } else {
-                    enterThinkingMode(nowMs)
-                }
-            }
-            else -> enterThinkingMode(nowMs)
-        }
-    }
-
-    private fun advanceStep(nowMs: Long) {
-        stepIndex++
-        if (stepIndex >= seqSteps.size) {
-            onSequenceCompleted(nowMs)
-        } else {
-            enterCurrentStep(nowMs)
-        }
-    }
-
-    private fun onSequenceCompleted(nowMs: Long) {
-        val duration = (nowMs - seqStartMs).coerceAtLeast(0L)
-
-        if (currentSeqName == "eat") {
-            eatCounter.reset()
-        } else if (isAutonomousSeq) {
-            eatCounter.onAutonomousSequenceFinished(duration)
-        }
-
-        // Nếu vừa đáp đất sau jump hoặc drop và đang chờ mở bubble -> mở ngay.
-        if (pendingOpenBubble && gravityDir.isFloor(currentEdge)) {
-            enterThinkingMode(nowMs)
-            return
-        }
-
-        // Nếu vừa hoàn thành nhảy xuống sàn khi đang travel -> tiếp tục đi tới đích nếu còn xa.
-        if (mode == Mode.JUMPING) {
-            mode = Mode.SEQUENCE
-            if (travelActive && travelTarget.edge == gravityDir.floorEdge) {
-                val dist = abs(currentOffset - travelTarget.offset)
-                if (dist > 6f * density) {
-                    val delta = Planner.shortestDeltaS(
-                        bounds.toPerimeterS(currentEdge, currentOffset),
-                        bounds.toPerimeterS(travelTarget.edge, travelTarget.offset),
-                        bounds.perimeter
-                    )
-                    travelDir = if (delta >= 0f) 1 else -1
-                    lastWalkMoveDir = travelDir
-                    startSequence("walk", nowMs, autonomous = true)
-                    return
-                }
-            }
-            travelActive = false
-            chooseNextAutonomousAction(nowMs)
-            return
-        }
-
-        if (mode == Mode.FALLING_DROP || mode == Mode.THINKING) {
-            mode = Mode.SEQUENCE
-            travelActive = false
-            startIdleClingSequence(nowMs)
-            return
-        }
-
-        // Hoàn thành sequence tự động.
-        if (currentSeqName == "walk" || currentSeqName == "climb") {
-            travelActive = false
-            if (!gravityDir.isFloor(currentEdge)) {
-                startSequence("stand_cling", nowMs, autonomous = true)
-                return
-            }
-        }
-        chooseNextAutonomousAction(nowMs)
-    }
-
-    private fun chooseNextAutonomousAction(nowMs: Long) {
-        val onFloor = gravityDir.isFloor(currentEdge)
-        if (eatCounter.shouldEatNow(onFloor)) {
-            travelActive = false
-            startSequence("eat", nowMs, autonomous = false)
-            return
-        }
-
-        val action = pickWeightedBrainAction()
-        if (action == "travel" && bounds.perimeter > 10f) {
-            startTravel(nowMs)
-        } else {
-            startIdleClingSequence(nowMs)
-        }
-    }
-
-    private fun startIdleClingSequence(nowMs: Long) {
-        mode = Mode.SEQUENCE
-        val seqName = if (gravityDir.isFloor(currentEdge)) "stand" else "stand_cling"
-        startSequence(seqName, nowMs, autonomous = true)
-    }
-
-    private fun pickWeightedBrainAction(): String {
-        val choices = script.brain.choices
-        if (choices.isEmpty()) return "stand"
-        var total = 0f
-        for (c in choices) total += c.weight
-        var r = random.nextFloat() * total
-        for (c in choices) {
-            r -= c.weight
-            if (r <= 0f) return c.action
-        }
-        return choices.last().action
-    }
-
-    private fun startTravel(nowMs: Long) {
-        if (cells.isEmpty()) {
-            cells = Planner.buildCells(bounds, script.global.cellDp * density)
-        }
-        val from = EdgePos(currentEdge, currentOffset)
-        val targetCell = Planner.pickTargetCell(
-            cells = cells,
-            current = from,
-            floorEdge = gravityDir.floorEdge,
-            floorChance = script.brain.travel.floorChance,
-            bounds = bounds,
-            random = random
-        )
-        val target = EdgePos(targetCell.edge, targetCell.offset)
-        val plan = Planner.planRoute(from, target, gravityDir, bounds)
-
-        travelActive = true
-        travelTarget = plan.target
-        travelDir = plan.direction
-
-        if (plan.shouldJumpNow) {
-            startJumpToFloor(nowMs)
-            return
-        }
-
-        if (gravityDir.isFloor(currentEdge)) {
-            lastWalkMoveDir = travelDir
-            startSequence("walk", nowMs, autonomous = true)
-        } else {
-            if (gravityDir.isWall(currentEdge)) lastWallMoveDir = travelDir
-            if (gravityDir.isCeiling(currentEdge)) lastCeilingMoveDir = travelDir
-            startSequence("climb", nowMs, autonomous = true)
-        }
-    }
-
-    private fun stepTravelMovement(dtSec: Float, nowMs: Long) {
-        val groupName = if (gravityDir.isFloor(currentEdge)) "walk" else "climb"
-        val speedDp = if (gravityDir.isFloor(currentEdge)) {
-            script.brain.travel.walkDp
-        } else {
-            script.brain.travel.climbDp
-        }
-        val speedMul = speedMultipliers[groupName] ?: 1f
-        val moveDist = speedDp * density * speedMul * dtSec
-        if (moveDist <= 0f) return
-
-        val edgeLen = bounds.edgeLength(currentEdge)
-        val targetSameEdge = currentEdge == travelTarget.edge
-
-        // Nếu đích nằm trên cùng cạnh, kiểm tra đã tới chưa.
-        if (targetSameEdge) {
-            val remaining = abs(travelTarget.offset - currentOffset)
-            if (remaining <= moveDist + 1f) {
-                currentOffset = travelTarget.offset
-                syncXYFromEdge()
-                travelActive = false
-                advanceStep(nowMs)
-                return
-            }
-            val dir = if (travelTarget.offset >= currentOffset) 1 else -1
-            travelDir = dir
-            currentOffset = (currentOffset + dir * moveDist).coerceIn(0f, edgeLen)
-            syncXYFromEdge()
-            updateOrientationForCurrentEdge()
-            return
-        }
-
-        // Di chuyển dọc theo cạnh tới góc tiếp theo theo travelDir.
-        val nextOffset = currentOffset + travelDir * moveDist
-        if (nextOffset in 0f..edgeLen) {
-            currentOffset = nextOffset
-            syncXYFromEdge()
-            updateOrientationForCurrentEdge()
-            return
-        }
-
-        // Chạm góc: chuyển sang cạnh kế tiếp.
-        val nextEdge = if (travelDir > 0) currentEdge.nextCw() else currentEdge.prevCcw()
-        val nextEdgeOffset = if (travelDir > 0) 0f else bounds.edgeLength(nextEdge)
-
-        currentEdge = nextEdge
-        currentOffset = nextEdgeOffset
-        syncXYFromEdge()
-
-        if (gravityDir.isFloor(nextEdge)) {
-            // An toàn: nếu từ tường về sàn thì nhảy xuống thay vì leo xuống.
-            startJumpToFloor(nowMs)
-            return
-        }
-
-        if (gravityDir.isWall(nextEdge)) lastWallMoveDir = travelDir
-        if (gravityDir.isCeiling(nextEdge)) lastCeilingMoveDir = travelDir
-
-        if (currentSeqName == "walk") {
-            // Chuyển từ đi trên sàn sang leo tường.
-            startSequence("climb", nowMs, autonomous = true)
-        } else {
-            // Đang leo tiếp qua góc tường <-> trần.
-            reverseClip = gravityDir.isWall(currentEdge) &&
-                SpriteTransform.computeWallReverse(travelDir, currentEdge, gravityDir)
-            updateOrientationForCurrentEdge()
-        }
-    }
-
-    private fun syncXYFromEdge() {
-        petX = bounds.toScreenX(currentEdge, currentOffset)
-        petY = bounds.toScreenY(currentEdge, currentOffset)
-    }
-
-    private fun updateOrientationForCurrentEdge() {
-        if (mode == Mode.PICKED_UP || mode == Mode.FALLING_DROP || mode == Mode.THINKING) {
-            currentRotDeg = gravityDir.uprightRotationDeg
-            currentFlipX = false
-            return
-        }
-
-        when {
-            gravityDir.isFloor(currentEdge) -> {
-                currentRotDeg = gravityDir.uprightRotationDeg
-                currentFlipX = if (currentClip == "walk" || currentClip == "xoay_nguoi" || currentClip == "xoay_lai") {
-                    SpriteTransform.computeWalkFlipX(lastWalkMoveDir, currentEdge, gravityDir, walkFacing)
-                } else {
-                    false
-                }
-            }
-            gravityDir.isWall(currentEdge) -> {
-                currentRotDeg = gravityDir.uprightRotationDeg
-                currentFlipX = SpriteTransform.computeWallFlipX(currentEdge, gravityDir, climbWall)
-            }
-            gravityDir.isCeiling(currentEdge) -> {
-                SpriteTransform.computeCeilingTransform(
-                    dirOnEdge = lastCeilingMoveDir,
-                    edge = currentEdge,
-                    gravity = gravityDir,
-                    climbWall = climbWall,
-                    outPair = tmpPair
-                )
-                currentRotDeg = tmpPair[0]
-                currentFlipX = tmpPair[1] < 0f
-            }
-        }
-    }
-
-    private fun saveCurrentSnapshot() {
-        savedMode = mode
-        savedSeqName = currentSeqName
-        savedStepIndex = stepIndex
-        savedClip = currentClip
-        savedFrameIndex = frameIndex
-        savedLoopDone = loopDone
-        savedTargetLoops = targetLoops
-        savedReverseClip = reverseClip
-        savedFlipX = currentFlipX
-        savedRotDeg = currentRotDeg
-        savedIsAutonomous = isAutonomousSeq
-        savedTravelActive = travelActive
-    }
-
-    private fun restoreSnapshot() {
-        mode = savedMode
-        currentSeqName = savedSeqName
-        seqSteps = script.sequences[savedSeqName] ?: listOf(SequenceStep.LoopTimes("stand", 1, 1))
-        stepIndex = savedStepIndex.coerceIn(0, (seqSteps.size - 1).coerceAtLeast(0))
-        currentClip = savedClip
-        val count = max(1, clipInfo.frameCount(currentClip))
-        frameIndex = savedFrameIndex.coerceIn(0, count - 1)
-        loopDone = savedLoopDone
-        targetLoops = savedTargetLoops
-        reverseClip = savedReverseClip
-        currentFlipX = savedFlipX
-        currentRotDeg = savedRotDeg
-        isAutonomousSeq = savedIsAutonomous
-        travelActive = savedTravelActive
-        frameAccumSec = 0f
-        if (isClingingMode()) {
-            syncXYFromEdge()
-            updateOrientationForCurrentEdge()
-        }
-    }
-
-    private fun forceDirty() {
-        lastReportedFrame = -1
-        lastReportedX = Int.MIN_VALUE
+    /** Leo xuống dọc tường thì phát clip leo ngược frame. */
+    private fun isReversed(): Boolean {
+        if (stepUntil != Until.ARRIVED || leg !is ClimbLeg || free) return false
+        if (edge != Edge.LEFT && edge != Edge.RIGHT) return false
+        val up = (edge == Edge.LEFT && moveDir > 0) || (edge == Edge.RIGHT && moveDir < 0)
+        return !up
     }
 }

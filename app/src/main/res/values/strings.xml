@@ -1,12 +1,35 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">Desktop Pet</string>
-    <string name="sprite_test_title">Test sprite</string>
-    <string name="notif_channel_name">Desktop Pet đang chạy</string>
-    <string name="notif_channel_desc">Thông báo duy trì thú cưng pixel nổi trên màn hình.</string>
-    <string name="notif_running_visible">Pet đang hiển thị trên màn hình</string>
-    <string name="notif_running_hidden">Pet đang tạm ẩn</string>
-    <string name="notif_action_hide">Ẩn pet</string>
-    <string name="notif_action_show">Hiện pet</string>
-    <string name="notif_action_settings">Mở cài đặt</string>
+    <string name="home_subtitle">Thú cưng pixel nổi trên màn hình</string>
+
+    <string name="home_status_need_permission">Cần cấp quyền hiển thị trên ứng dụng khác</string>
+    <string name="home_status_running">Pet đang chạy</string>
+    <string name="home_status_stopped">Pet đang tắt</string>
+    <string name="btn_grant">Cấp quyền hiển thị</string>
+    <string name="btn_start">Bật pet</string>
+    <string name="btn_stop">Tắt pet</string>
+    <string name="btn_test_sprite">Test sprite</string>
+
+    <string name="notif_channel">Desktop Pet</string>
+    <string name="notif_running">Pet đang chạy</string>
+    <string name="notif_hidden">Pet đang ẩn</string>
+    <string name="notif_hide">Ẩn pet</string>
+    <string name="notif_show">Hiện pet</string>
+    <string name="notif_settings">Mở cài đặt</string>
+
+    <string name="toast_need_overlay">Chưa có quyền hiển thị trên ứng dụng khác</string>
+    <string name="toast_load_failed">Không nạp được pet: %1$s</string>
+    <string name="toast_overlay_failed">Không hiển thị được pet trên màn hình</string>
+
+    <string name="test_title">Test sprite</string>
+    <string name="test_loading">Đang nạp sprite…</string>
+    <string name="test_info">%1$s · frame %2$d/%3$d · %4$d fps</string>
+    <string name="test_flip">Lật ngang</string>
+    <string name="test_rotate">Xoay: %1$d°</string>
+    <string name="test_walk_title">Clip walk: pet đang nhìn về phía nào?</string>
+    <string name="test_climb_title">Clip climb: pet đang bám tường bên nào?</string>
+    <string name="test_left">Trái</string>
+    <string name="test_right">Phải</string>
+    <string name="test_hint">Chọn clip walk hoặc climb, xem pet đang quay về hướng nào rồi bấm đúng bên. Lựa chọn được lưu ngay.</string>
 </resources>

@@ -1,66 +1,50 @@
 package com.example.desktoppet.ui
 
-import android.content.Intent
 import android.os.Bundle
-import android.view.Choreographer
+import android.os.Handler
+import android.os.Looper
 import android.view.View
 import android.widget.AdapterView
 import android.widget.ArrayAdapter
-import android.widget.RadioButton
-import android.widget.RadioGroup
 import android.widget.Spinner
 import android.widget.TextView
-import android.widget.Toast
 import androidx.appcompat.app.AppCompatActivity
 import com.example.desktoppet.R
 import com.example.desktoppet.SettingsStore
-import com.example.desktoppet.engine.BehaviorScriptParser
-import com.example.desktoppet.service.PetService
+import com.example.desktoppet.sprite.SpriteLoader
 import com.example.desktoppet.sprite.SpritePack
-import com.example.desktoppet.sprite.SpritePackLoader
 import com.google.android.material.button.MaterialButton
+import com.google.android.material.button.MaterialButtonToggleGroup
+import com.google.android.material.materialswitch.MaterialSwitch
+import kotlin.math.roundToInt
 
-/** Màn hình kiểm tra từng clip sprite, thử lật/xoay và lưu walkFacing/climbWall. */
+/**
+ * Màn Test sprite: chọn clip, xem lặp, thử lật ngang / xoay,
+ * và đặt hướng nhìn của walk, bên tường của climb (lưu ngay).
+ */
 class SpriteTestActivity : AppCompatActivity() {
 
     private lateinit var settings: SettingsStore
-    private var spritePack: SpritePack? = null
+    private lateinit var preview: PetView
+    private lateinit var info: TextView
+    private lateinit var spinner: Spinner
+    private lateinit var flipSwitch: MaterialSwitch
+    private lateinit var rotateButton: MaterialButton
+    private lateinit var walkGroup: MaterialButtonToggleGroup
+    private lateinit var climbGroup: MaterialButtonToggleGroup
 
-    private lateinit var previewView: PetView
-    private lateinit var txtFrameInfo: TextView
-    private lateinit var txtPackInfo: TextView
-    private lateinit var btnPlayPause: MaterialButton
-    private lateinit var radioWalkFacing: RadioGroup
-    private lateinit var radioClimbWall: RadioGroup
+    private val handler = Handler(Looper.getMainLooper())
+    private var pack: SpritePack? = null
+    private var clipName = "stand"
+    private var frame = 0
+    private var rotation = 0f
 
-    private var selectedClip = "stand"
-    private var frameIdx = 0
-    private var playing = true
-    private var flipX = false
-    private var rotationDeg = 0f
-    private var lastFrameNanos = 0L
-    private var accumSec = 0f
-
-    private val frameCallback = object : Choreographer.FrameCallback {
-        override fun doFrame(frameTimeNanos: Long) {
-            if (!playing) return
-            if (lastFrameNanos == 0L) lastFrameNanos = frameTimeNanos
-            val dt = ((frameTimeNanos - lastFrameNanos) / 1_000_000_000f).coerceIn(0f, 0.1f)
-            lastFrameNanos = frameTimeNanos
-
-            val clip = spritePack?.clip(selectedClip)
-            if (clip != null && clip.frameCount > 0) {
-                accumSec += dt
-                val interval = 1f / 12f
-                var changed = false
-                while (accumSec >= interval) {
-                    accumSec -= interval
-                    frameIdx = (frameIdx + 1) % clip.frameCount
-                    changed = true
-                }
-                if (changed) drawPreview()
-            }
-            Choreographer.getInstance().postFrameCallback(this)
+    private val player = object : Runnable {
+        override fun run() {
+            val c = pack?.clips?.get(clipName) ?: return
+            frame = (frame + 1) % c.frames.size
+            show()
+            handler.postDelayed(this, frameDelayMs())
         }
     }
 
@@ -69,126 +53,99 @@ class SpriteTestActivity : AppCompatActivity() {
         setContentView(R.layout.activity_sprite_test)
         settings = SettingsStore(this)
 
-        val container = findViewById<android.widget.FrameLayout>(R.id.previewContainer)
-        previewView = PetView(this)
-        container.addView(previewView)
+        preview = findViewById(R.id.preview)
+        info = findViewById(R.id.infoText)
+        spinner = findViewById(R.id.clipSpinner)
+        flipSwitch = findViewById(R.id.flipSwitch)
+        rotateButton = findViewById(R.id.rotateButton)
+        walkGroup = findViewById(R.id.walkGroup)
+        climbGroup = findViewById(R.id.climbGroup)
+        rotateButton.text = getString(R.string.test_rotate, 0)
 
-        txtFrameInfo = findViewById(R.id.txtFrameInfo)
-        txtPackInfo = findViewById(R.id.txtPackInfo)
-        btnPlayPause = findViewById(R.id.btnPlayPause)
-        radioWalkFacing = findViewById(R.id.radioWalkFacing)
-        radioClimbWall = findViewById(R.id.radioClimbWall)
+        flipSwitch.setOnCheckedChangeListener { _, _ -> show() }
+        rotateButton.setOnClickListener {
+            rotation = (rotation + 90f) % 360f
+            rotateButton.text = getString(R.string.test_rotate, rotation.toInt())
+            show()
+        }
 
-        findViewById<MaterialButton>(R.id.btnTestBack).setOnClickListener { finish() }
+        // Nạp ~20 MB bitmap ngoài luồng chính.
+        val app = applicationContext
+        Thread {
+            var loaded: SpritePack? = null
+            var error: String? = null
+            try {
+                loaded = SpriteLoader.loadFromAssets(app)
+            } catch (t: Throwable) {
+                error = t.message ?: t.javaClass.simpleName
+            }
+            val l = loaded
+            val er = error
+            runOnUiThread { if (!isFinishing && !isDestroyed) onLoaded(l, er) }
+        }.start()
+    }
 
-        val pack = SpritePackLoader.loadActiveOrDefault(this, settings.activePackId)
-        spritePack = pack
-        txtPackInfo.text = "Gói: ${pack.manifest.name} (${pack.frameWidth}×${pack.frameHeight} px)"
+    private fun onLoaded(p: SpritePack?, error: String?) {
+        if (p == null) {
+            info.text = getString(R.string.toast_load_failed, error ?: "?")
+            return
+        }
+        pack = p
 
-        val spinner = findViewById<Spinner>(R.id.spinnerClip)
-        val clipList = BehaviorScriptParser.REQUIRED_CLIPS
-        spinner.adapter = ArrayAdapter(this, android.R.layout.simple_spinner_dropdown_item, clipList)
+        spinner.adapter = ArrayAdapter(
+            this, android.R.layout.simple_spinner_dropdown_item, SpriteLoader.REQUIRED_CLIPS
+        )
         spinner.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
             override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) {
-                selectedClip = clipList[position]
-                frameIdx = 0
-                accumSec = 0f
-                drawPreview()
+                clipName = SpriteLoader.REQUIRED_CLIPS[position]
+                frame = 0
+                show()
+                restartPlayer()
             }
 
-            override fun onNothingSelected(parent: AdapterView<*>?) = Unit
+            override fun onNothingSelected(parent: AdapterView<*>?) {}
         }
 
-        btnPlayPause.setOnClickListener {
-            playing = !playing
-            btnPlayPause.text = if (playing) "Tạm dừng" else "Phát tiếp"
-            lastFrameNanos = 0L
-            if (playing) Choreographer.getInstance().postFrameCallback(frameCallback)
+        walkGroup.check(
+            if (settings.walkFacingRight(p.id, p.walkFacingRight)) R.id.walkRight else R.id.walkLeft
+        )
+        walkGroup.addOnButtonCheckedListener { _, checkedId, isChecked ->
+            if (isChecked) settings.setWalkFacingRight(p.id, checkedId == R.id.walkRight)
+        }
+        climbGroup.check(
+            if (settings.climbWallLeft(p.id, p.climbWallLeft)) R.id.climbLeft else R.id.climbRight
+        )
+        climbGroup.addOnButtonCheckedListener { _, checkedId, isChecked ->
+            if (isChecked) settings.setClimbWallLeft(p.id, checkedId == R.id.climbLeft)
         }
 
-        findViewById<MaterialButton>(R.id.btnFlipH).setOnClickListener {
-            flipX = !flipX
-            drawPreview()
-        }
-        findViewById<MaterialButton>(R.id.btnRotate90).setOnClickListener {
-            rotationDeg = (rotationDeg + 90f) % 360f
-            drawPreview()
-        }
-        findViewById<MaterialButton>(R.id.btnPrevFrame).setOnClickListener {
-            val count = spritePack?.frameCount(selectedClip) ?: 1
-            frameIdx = (frameIdx - 1 + count) % count
-            drawPreview()
-        }
-        findViewById<MaterialButton>(R.id.btnNextFrame).setOnClickListener {
-            val count = spritePack?.frameCount(selectedClip) ?: 1
-            frameIdx = (frameIdx + 1) % count
-            drawPreview()
-        }
-
-        syncOrientationRadios(pack)
-
-        findViewById<MaterialButton>(R.id.btnSaveOrientation).setOnClickListener {
-            val walk = if (radioWalkFacing.checkedRadioButtonId == R.id.rbWalkRight) "right" else "left"
-            val climb = if (radioClimbWall.checkedRadioButtonId == R.id.rbClimbRight) "right" else "left"
-            settings.walkFacingOverride = walk
-            settings.climbWallOverride = climb
-            notifyServiceConfigChanged()
-            Toast.makeText(this, "Đã lưu: walkFacing=$walk, climbWall=$climb", Toast.LENGTH_SHORT).show()
-        }
-
-        findViewById<MaterialButton>(R.id.btnResetOrientation).setOnClickListener {
-            settings.clearOrientationOverrides()
-            syncOrientationRadios(pack)
-            notifyServiceConfigChanged()
-            Toast.makeText(this, "Đã khôi phục theo manifest của gói", Toast.LENGTH_SHORT).show()
-        }
-
-        drawPreview()
-    }
-
-    private fun syncOrientationRadios(pack: SpritePack) {
-        val walk = settings.getEffectiveWalkFacing(pack.manifest)
-        val climb = settings.getEffectiveClimbWall(pack.manifest)
-        findViewById<RadioButton>(if (walk == "right") R.id.rbWalkRight else R.id.rbWalkLeft).isChecked = true
-        findViewById<RadioButton>(if (climb == "right") R.id.rbClimbRight else R.id.rbClimbLeft).isChecked = true
-    }
-
-    private fun drawPreview() {
-        val clip = spritePack?.clip(selectedClip) ?: return
-        val total = clip.frameCount
-        val safeIdx = frameIdx.coerceIn(0, (total - 1).coerceAtLeast(0))
-        previewView.updateFrame(clip.frameAt(safeIdx), rotationDeg, flipX)
-        txtFrameInfo.text = "Clip: $selectedClip · Frame ${safeIdx + 1}/$total · Xoay ${rotationDeg.toInt()}° · Lật: ${if (flipX) "Có" else "Không"}"
-    }
-
-    private fun notifyServiceConfigChanged() {
-        val intent = Intent(this, PetService::class.java).apply {
-            action = PetService.ACTION_RELOAD_SETTINGS
-        }
-        try {
-            startService(intent)
-        } catch (_: Exception) {
-            // Service chưa chạy thì bỏ qua; lần bật sau sẽ đọc giá trị mới.
-        }
+        show()
+        restartPlayer()
     }
 
     override fun onResume() {
         super.onResume()
-        if (playing) {
-            lastFrameNanos = 0L
-            Choreographer.getInstance().postFrameCallback(frameCallback)
-        }
+        if (pack != null) restartPlayer()
     }
 
     override fun onPause() {
+        handler.removeCallbacks(player)
         super.onPause()
-        Choreographer.getInstance().removeFrameCallback(frameCallback)
     }
 
-    override fun onDestroy() {
-        super.onDestroy()
-        Choreographer.getInstance().removeFrameCallback(frameCallback)
-        spritePack?.recycle()
-        spritePack = null
+    private fun fpsOf(): Int = (pack?.fps?.get(clipName) ?: 12f).roundToInt().coerceAtLeast(1)
+
+    private fun frameDelayMs(): Long = 1000L / fpsOf()
+
+    private fun restartPlayer() {
+        handler.removeCallbacks(player)
+        handler.postDelayed(player, frameDelayMs())
+    }
+
+    private fun show() {
+        val c = pack?.clips?.get(clipName) ?: return
+        val i = frame.coerceIn(0, c.frames.size - 1)
+        preview.setFrame(c.frames[i], flipSwitch.isChecked, rotation)
+        info.text = getString(R.string.test_info, clipName, i + 1, c.frames.size, fpsOf())
     }
 }

@@ -1,6 +1,1 @@
-{
-  "name": "B2 pixel",
-  "walkFacing": "left",
-  "climbWall": "right",
-  "fps": {}
-}
+{ "name": "B2 pixel", "walkFacing": "right", "climbWall": "left" }

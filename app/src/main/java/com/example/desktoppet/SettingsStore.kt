@@ -2,114 +2,53 @@ package com.example.desktoppet
 
 import android.content.Context
 import android.content.SharedPreferences
-import com.example.desktoppet.engine.BehaviorScriptParser
-import com.example.desktoppet.sprite.PackManifest
-import com.example.desktoppet.sprite.SpritePackLoader
 
-/** Lưu cấu hình người dùng bền vững bằng SharedPreferences. */
-class SettingsStore(private val context: Context) {
+/** Cài đặt người dùng, lưu bằng SharedPreferences. */
+class SettingsStore(context: Context) {
 
-    private val prefs: SharedPreferences =
-        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+    private val sp: SharedPreferences =
+        context.applicationContext.getSharedPreferences("desktop_pet", Context.MODE_PRIVATE)
 
-    var petEnabled: Boolean
-        get() = prefs.getBoolean(KEY_PET_ENABLED, true)
-        set(value) = prefs.edit().putBoolean(KEY_PET_ENABLED, value).apply()
-
-    var petSizeDp: Int
-        get() = prefs.getInt(KEY_PET_SIZE_DP, 110).coerceIn(60, 200)
-        set(value) = prefs.edit().putInt(KEY_PET_SIZE_DP, value.coerceIn(60, 200)).apply()
-
-    var showHud: Boolean
-        get() = prefs.getBoolean(KEY_SHOW_HUD, false)
-        set(value) = prefs.edit().putBoolean(KEY_SHOW_HUD, value).apply()
-
-    var activePackId: String
-        get() = prefs.getString(KEY_ACTIVE_PACK_ID, SpritePackLoader.DEFAULT_PACK_ID)
-            ?: SpritePackLoader.DEFAULT_PACK_ID
+    /** Chiều cao pet (dp). */
+    var petHeightDp: Int
+        get() = sp.getInt("petHeightDp", 110)
         set(value) {
-            prefs.edit().putString(KEY_ACTIVE_PACK_ID, value).apply()
+            sp.edit().putInt("petHeightDp", value.coerceIn(60, 200)).apply()
         }
 
-    var walkFacingOverride: String?
-        get() = prefs.getString(KEY_WALK_FACING_OVERRIDE, null)
+    /** Script hành vi người dùng dán vào (null = dùng script mặc định). */
+    var customScript: String?
+        get() = sp.getString("behaviorScript", null)
         set(value) {
-            if (value == null) prefs.edit().remove(KEY_WALK_FACING_OVERRIDE).apply()
-            else prefs.edit().putString(KEY_WALK_FACING_OVERRIDE, value).apply()
+            val e = sp.edit()
+            if (value == null) e.remove("behaviorScript") else e.putString("behaviorScript", value)
+            e.apply()
         }
 
-    var climbWallOverride: String?
-        get() = prefs.getString(KEY_CLIMB_WALL_OVERRIDE, null)
-        set(value) {
-            if (value == null) prefs.edit().remove(KEY_CLIMB_WALL_OVERRIDE).apply()
-            else prefs.edit().putString(KEY_CLIMB_WALL_OVERRIDE, value).apply()
-        }
-
-    var behaviorScriptJson: String?
-        get() = prefs.getString(KEY_BEHAVIOR_SCRIPT, null)
-        set(value) {
-            if (value == null) prefs.edit().remove(KEY_BEHAVIOR_SCRIPT).apply()
-            else prefs.edit().putString(KEY_BEHAVIOR_SCRIPT, value).apply()
-        }
-
-    fun getSpeedMultiplier(group: String): Float {
-        return prefs.getFloat(KEY_SPEED_PREFIX + group, 1.0f).coerceIn(0.5f, 2.0f)
+    /** Clip walk vẽ pet nhìn sang phải? Chưa chỉnh thì dùng giá trị của gói pet. */
+    fun walkFacingRight(packId: String, default: Boolean): Boolean {
+        val v = sp.getString("walkFacing.$packId", null) ?: return default
+        return v == "right"
     }
 
-    fun setSpeedMultiplier(group: String, value: Float) {
-        prefs.edit().putFloat(KEY_SPEED_PREFIX + group, value.coerceIn(0.5f, 2.0f)).apply()
+    fun setWalkFacingRight(packId: String, right: Boolean) {
+        sp.edit().putString("walkFacing.$packId", if (right) "right" else "left").apply()
     }
 
-    fun getAllSpeedMultipliers(): Map<String, Float> {
-        val map = LinkedHashMap<String, Float>()
-        for (g in BehaviorScriptParser.SPEED_GROUP_NAMES) {
-            map[g] = getSpeedMultiplier(g)
-        }
-        return map
+    /** Clip climb vẽ pet bám tường bên trái? */
+    fun climbWallLeft(packId: String, default: Boolean): Boolean {
+        val v = sp.getString("climbWall.$packId", null) ?: return default
+        return v == "left"
     }
 
-    fun loadDefaultBehaviorJson(): String {
-        return context.assets.open("behavior/default.json").bufferedReader().use { it.readText() }
+    fun setClimbWallLeft(packId: String, left: Boolean) {
+        sp.edit().putString("climbWall.$packId", if (left) "left" else "right").apply()
     }
 
-    fun getEffectiveBehaviorJson(): String {
-        return behaviorScriptJson ?: loadDefaultBehaviorJson()
-    }
+    /** Hệ số tốc độ của nhóm (stand/walk/climb/eat/interact), mặc định 1. */
+    fun speed(group: String): Float = sp.getFloat("speed.$group", 1f)
 
-    fun getEffectiveWalkFacing(manifest: PackManifest): String {
-        val ov = walkFacingOverride
-        return if (ov == "left" || ov == "right") ov else manifest.walkFacing
-    }
-
-    fun getEffectiveClimbWall(manifest: PackManifest): String {
-        val ov = climbWallOverride
-        return if (ov == "left" || ov == "right") ov else manifest.climbWall
-    }
-
-    fun resetPackToDefault() {
-        prefs.edit()
-            .putString(KEY_ACTIVE_PACK_ID, SpritePackLoader.DEFAULT_PACK_ID)
-            .remove(KEY_WALK_FACING_OVERRIDE)
-            .remove(KEY_CLIMB_WALL_OVERRIDE)
-            .apply()
-    }
-
-    fun clearOrientationOverrides() {
-        prefs.edit()
-            .remove(KEY_WALK_FACING_OVERRIDE)
-            .remove(KEY_CLIMB_WALL_OVERRIDE)
-            .apply()
-    }
-
-    companion object {
-        private const val PREFS_NAME = "desktop_pet_prefs"
-        private const val KEY_PET_ENABLED = "pet_enabled"
-        private const val KEY_PET_SIZE_DP = "pet_size_dp"
-        private const val KEY_SHOW_HUD = "show_hud"
-        private const val KEY_ACTIVE_PACK_ID = "active_pack_id"
-        private const val KEY_WALK_FACING_OVERRIDE = "walk_facing_override"
-        private const val KEY_CLIMB_WALL_OVERRIDE = "climb_wall_override"
-        private const val KEY_BEHAVIOR_SCRIPT = "behavior_script_json"
-        private const val KEY_SPEED_PREFIX = "speed_"
+    fun setSpeed(group: String, value: Float) {
+        sp.edit().putFloat("speed.$group", value.coerceIn(0.5f, 2f)).apply()
     }
 }
